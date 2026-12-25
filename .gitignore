@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime state the plugin regenerates (never track a live install's state)
+_runtime.json
+_settings_override.json
+_strata_start.log
+_strata_app.log
+*.log
+
+# Local environment / secrets
+.env

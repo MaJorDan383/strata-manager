@@ -1,0 +1,210 @@
+"""Strata desktop-app API, shared by both halves of the plugin.
+
+The app's own host serves ``http://127.0.0.1:47831`` (``shell-prefs.mjs``
+``DEFAULT_PORT``; the shell takes the next free port only when 47831 is busy). Its
+browser-facing guard challenges requests that carry browser headers (Origin /
+Sec-Fetch-Site); this plugin's urllib calls carry neither, so they pass as scripts
+(``request-guard.mjs``, rule 4). That makes the app's own routes the safe way to start a
+model *through the app*, so its GUI always knows what is loaded and its Unload/Stop
+buttons stay authoritative.
+
+Routes used here (verified in the installed 0.2.41 host):
+
+- ``GET  /api/native``                       full state: ``external``, ``instances``,
+                                             ``installed.models``
+- ``POST /api/native/operations``            ``{"kind": "load", "args": {...}}`` -> 202
+- ``POST /api/native/instances/<id>/unload`` free the model the app owns -> 200
+- ``POST /api/models/unload``                free whatever the app considers loaded -> 200
+- ``POST /api/native/auto-load``             ``{"enabled": true}`` reload the last model
+
+The instance shape on ``/api/native``: ``{id, status: loading|ready|error|unloading,
+model, port, profile, label, ...}``. ``status`` "ready" means the engine answered.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+import urllib.request
+
+#: The app's host port (shell-prefs.mjs DEFAULT_PORT). The shell only drifts off it when
+#: 47831 itself is busy, which a single-user machine does not normally see.
+DEFAULT_HOST_PORT = 47831
+_PROBE_TIMEOUT = 1.0
+_REFRESH_TIMEOUT = 20.0
+_OPERATION_TIMEOUT = 30.0
+_UNLOAD_TIMEOUT = 200.0
+
+
+def _get(url: str, timeout: float) -> tuple[int, object]:
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.close()
+        except Exception:  # health: allow BLE001
+            pass
+        return exc.code, None
+    except Exception:  # health: allow BLE001 -- refused/timeout are both "not up"
+        return 0, None
+    try:
+        return 200, json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:  # health: allow BLE001
+        return 200, None
+
+
+def _post(url: str, payload: dict | None, timeout: float) -> tuple[int, object]:
+    data = json.dumps(payload or {}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read()
+        except Exception:  # health: allow BLE001
+            body = b""
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:  # health: allow BLE001
+            pass
+        try:
+            return code, json.loads(body.decode("utf-8", errors="replace"))
+        except Exception:  # health: allow BLE001
+            return code, None
+    except Exception:  # health: allow BLE001
+        return 0, None
+    try:
+        return 200, json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:  # health: allow BLE001
+        return 200, None
+
+
+def find_host(port: int = DEFAULT_HOST_PORT) -> str | None:
+    """The app host's root URL, or None when it does not answer."""
+    root = f"http://127.0.0.1:{port}"
+    status, state = _get(f"{root}/api/native", _PROBE_TIMEOUT)
+    return root if status == 200 and isinstance(state, dict) else None
+
+
+def app_state(root: str, timeout: float = _REFRESH_TIMEOUT) -> dict:
+    """``GET /api/native`` -- external servers, the app's instances, its jobs."""
+    status, state = _get(f"{root.rstrip('/')}/api/native", timeout)
+    return state if status == 200 and isinstance(state, dict) else {}
+
+
+def instances_of(state: dict) -> list[dict]:
+    out = state.get("instances") if isinstance(state, dict) else None
+    return [i for i in out if isinstance(i, dict)] if isinstance(out, list) else []
+
+
+def resident_instance(state: dict) -> dict | None:
+    """An actively resident/loading instance; ``phase: unloaded`` is not resident.
+
+    Strata leaves the app-side instance record at ``status: ready`` after its idle
+    timer frees the engine. Its ``phase`` becomes ``unloaded`` in that case, while the
+    app's OpenAI gateway remains up. Don't treat that record as a loaded model: the
+    plugin must issue a new app load job on the next request.
+    """
+    loading = None
+    for inst in instances_of(state):
+        status = str(inst.get("status") or "")
+        phase = str(inst.get("phase") or "").lower()
+        if status == "ready" and phase != "unloaded":
+            return inst
+        if status == "loading" and loading is None:
+            loading = inst
+    return loading
+
+
+def ready_instance(state: dict) -> dict | None:
+    """A truly resident ready instance; ready + phase=unloaded is idle-stopped."""
+    for inst in instances_of(state):
+        if str(inst.get("status") or "") == "ready" and \
+                str(inst.get("phase") or "").lower() != "unloaded":
+            return inst
+    return None
+
+
+def external_running(state: dict) -> list[dict]:
+    """Servers the app sees on its ports that it did not start (its ``external`` list)."""
+    out = state.get("external") if isinstance(state, dict) else None
+    return [e for e in out if isinstance(e, dict)] if isinstance(out, list) else []
+
+
+def installed_ids(state: dict) -> list[str]:
+    installed = state.get("installed") if isinstance(state, dict) else None
+    models = installed.get("models") if isinstance(installed, dict) else None
+    if not isinstance(models, list):
+        return []
+    return [str(m.get("model")) for m in models
+            if isinstance(m, dict) and isinstance(m.get("model"), str)]
+
+
+def load_model(root: str, model: str, *, resource_profile: str | None = None,
+               vision: str = "yes", timeout: float = _OPERATION_TIMEOUT) -> tuple[int, object]:
+    """``POST /api/native/operations`` kind ``load``: the app loads the model itself.
+
+    The app may keep a record with ``status: ready, phase: unloaded`` after its idle
+    timer frees the engine. In the installed app's load operation, a matching ready record
+    with the same model/placement can take the "already ready" early return and never
+    spawn a new engine. Remove ONLY that stale unloaded record through the app's own
+    instance-unload route first; then the app's normal load job allocates a fresh instance
+    and the GUI tracks it normally. Never unload an actively resident instance here.
+    """
+    state = app_state(root, timeout)
+    stale = next((i for i in instances_of(state)
+                  if str(i.get("model") or "") == model
+                  and str(i.get("status") or "") == "ready"
+                  and str(i.get("phase") or "").lower() == "unloaded"), None)
+    if stale and stale.get("id"):
+        code, payload = unload_instance(root, str(stale["id"]), timeout)
+        if code not in (200, 404):
+            return code, payload
+    args: dict = {"model": model, "vision": vision}
+    if resource_profile:
+        args["resourceProfile"] = resource_profile
+    return _post(f"{root.rstrip('/')}/api/native/operations",
+                 {"kind": "load", "args": args}, timeout)
+
+
+def unload_instance(root: str, instance_id: str,
+                    timeout: float = _UNLOAD_TIMEOUT) -> tuple[int, object]:
+    """``POST /api/native/instances/<id>/unload`` -- free the app's own instance."""
+    return _post(f"{root.rstrip('/')}/api/native/instances/{instance_id}/unload",
+                 {}, timeout)
+
+
+def unload_any(root: str, timeout: float = _UNLOAD_TIMEOUT) -> tuple[int, object]:
+    """``POST /api/models/unload`` -- the app's general unload (its Models page button)."""
+    return _post(f"{root.rstrip('/')}/api/models/unload", {}, timeout)
+
+
+def set_auto_load(root: str, enabled: bool = True,
+                  timeout: float = _OPERATION_TIMEOUT) -> tuple[int, object]:
+    """``POST /api/native/auto-load`` -- the app reloads its last model at every start."""
+    return _post(f"{root.rstrip('/')}/api/native/auto-load",
+                 {"enabled": bool(enabled)}, timeout)
+
+
+def wait_ready(root: str, deadline_s: float, poll_s: float = 2.0) -> dict | None:
+    """Poll ``/api/native`` until an instance is ready (or the deadline passes).
+
+    Returns the ready instance, or None. A load that failed leaves ``instances`` empty
+    with an error job; the caller reads that from ``app_state()["jobs"]`` itself.
+    """
+    deadline = time.monotonic() + max(1.0, deadline_s)
+    while True:
+        state = app_state(root, _PROBE_TIMEOUT)
+        inst = ready_instance(state)
+        if inst is not None:
+            return inst
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(poll_s)
