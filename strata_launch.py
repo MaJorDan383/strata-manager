@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -298,7 +299,9 @@ def hidden_popen_kwargs(*, minimized: bool = False) -> dict:
     only a way to open quietly, not tray-only: Windows has no ``SW_HIDE``-to-tray flag and
     the shell has no CLI switch for it, so ``spawn_desktop_app`` follows the launch with
     the shell's own close button (``WM_CLOSE``), which hides the window to the tray when
-    its "minimise to tray" preference (``shell-prefs.json`` ``tray: true``) is on.
+    its "minimise to tray" preference (``shell-prefs.json`` ``tray: true``) is on. The
+    window is held off-screen from the moment it appears and the close is sent only once
+    the page has loaded, so nothing paints on screen and the close parks instead of quits.
     """
     if os.name != "nt":
         return {"start_new_session": True}
@@ -472,16 +475,15 @@ def desktop_app_exe(home: Path | None) -> Path | None:
 def spawn_desktop_app(home: Path | None, log_path: Path | None = None) -> tuple[bool, str]:
     """Launch the Strata desktop app tray-only, without activation.
 
-    ``SW_SHOWMINNOACTIVE`` puts the app in the taskbar without raising it, so nothing
-    steals focus or moves the cursor, but it is still a taskbar window. The shell has no
-    "start in tray" switch and Windows has no show-window flag for the tray, so as soon
-    as the app's window exists the launcher posts ``WM_CLOSE`` to it -- the same message
-    the window's close button sends. With ``tray: true`` in ``shell-prefs.json`` (read
-    once by the shell at start) the shell answers by hiding the window and staying alive
-    in the tray, its host on 47831 and any model it loads still running. With the
-    preference off the close would quit the app, so nothing is posted then and the app
-    stays minimized. The wait/close runs on a daemon thread so a slow window creation
-    never delays the turn hook or the dashboard worker that called this.
+    The shell has no "start in tray" switch and it shows its own window during startup,
+    so no Windows show flag can stop the flash. With ``tray: true`` in
+    ``shell-prefs.json`` a daemon thread keeps that window off-screen from the instant
+    it appears and posts ``WM_CLOSE`` -- the window's own close button -- only once the
+    page has put its version in the caption (the shell's sign that the page is up; the
+    close parks the app to the tray with its host on 47831 and any loaded model still
+    running). With the preference off the close would
+    quit the app, so nothing is posted and the app stays minimized. The thread never
+    delays the turn hook or the dashboard worker that called this.
 
     ``CREATE_NO_WINDOW`` is still right here: it shapes the *console* the node host
     inherits, while ``STARTUPINFO``/``SW_SHOWMINNOACTIVE`` shapes the app's own window.
@@ -560,12 +562,14 @@ def tray_enabled(env: dict | None = None) -> bool:
     return isinstance(prefs, dict) and prefs.get("tray") is True
 
 
-def app_window_handles(pid: int) -> list[int]:
-    """The visible top-level ``Tauri Window`` handles owned by *pid* (Windows; [] elsewhere).
+def app_window_handles(pid: int, *, include_hidden: bool = False) -> list[int]:
+    """The top-level ``Tauri Window`` handles owned by *pid* (Windows; [] elsewhere).
 
     The app's other top-level windows (``ai.strata.desktop-*`` webview helpers,
     ``Tao Thread Event Target``, IME) are not the window a close button belongs to, so
-    only Tauri's own window class is returned.
+    only Tauri's own window class is returned. Hidden windows are skipped unless
+    ``include_hidden`` is set, because the parking thread moves the window off-screen
+    and then needs to find it again after it is no longer visible.
     """
     if os.name != "nt" or not pid:
         return []
@@ -589,7 +593,7 @@ def app_window_handles(pid: int) -> list[int]:
         def visit(hwnd, _lparam):
             owner = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-            if owner.value == pid and user32.IsWindowVisible(hwnd):
+            if owner.value == pid and (include_hidden or user32.IsWindowVisible(hwnd)):
                 name = ctypes.create_unicode_buffer(64)
                 user32.GetClassNameW(hwnd, name, 64)
                 if name.value == "Tauri Window":
@@ -602,18 +606,93 @@ def app_window_handles(pid: int) -> list[int]:
         return []
 
 
-def close_app_window_to_tray(pid: int, *, wait_s: float = 20.0,
-                             settle_s: float = 0.5) -> bool:
-    """Post ``WM_CLOSE`` to the app's window, exactly what its close button sends.
+_PAGE_CAPTION_RE = re.compile(r"\bv\d+(?:\.\d+)+")
 
-    Tauri turns that into ``close-requested``, which the shell answers by hiding the
-    window to the tray when ``tray: true`` (measured on 0.2.41 and 0.2.44: the process,
-    its host on 47831 and any loaded model stay up, the taskbar button disappears).
-    ``PostMessageW`` needs no foreground, does not activate anything and moves no cursor,
-    so focus is untouched. Returns True once the window is no longer visible.
+
+def app_window_title(hwnd: int) -> str:
+    """The caption of a window, or '' when it cannot be read (Windows; '' elsewhere)."""
+    if os.name != "nt" or not hwnd:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        return buf.value
+    except Exception:  # health: allow BLE001
+        return ""
+
+
+def page_caption_ready(title: str) -> bool:
+    """True once the caption carries the page's version (``Strata v0.2.44 · Engine 0.1.94``).
+
+    Tauri creates the shell window with the bare product name (``Strata``); the page
+    replaces it after its scripts have run. Until then ``WM_CLOSE`` is a real close:
+    measured on 0.2.44 the window disappears but the process exits about 2.6 s later.
+    After it the same message parks the window in the tray and the process (host and
+    any loaded model) stays up -- which is the only exterior sign of "the page is up"
+    that the shell exposes.
+    """
+    return bool(_PAGE_CAPTION_RE.search(title or ""))
+
+
+def process_alive(pid: int) -> bool:
+    """True when *pid* is still running (Windows; never raises)."""
+    if os.name != "nt" or not pid:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE,
+                                                ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x1000, False, pid)   # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return (bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code)))
+                    and code.value == 259)                      # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:  # health: allow BLE001
+        return False
+
+
+def close_app_window_to_tray(pid: int, *, wait_s: float = 45.0) -> bool:
+    """Park the app's window to the tray without it ever painting on screen.
+
+    The shell has no start-hidden switch and it shows its window itself during
+    startup, so a show flag cannot stop the flash. The window is moved off-screen the
+    instant its show event fires (an ``EVENT_OBJECT_SHOW`` hook, with a 5 ms poll as
+    backstop) -- a position change, not a hide, because hiding the window while
+    WebView2 is attaching to it fails webview creation with ``0x800700AA`` and leaves
+    the app with no page.
+
+    ``WM_CLOSE`` is posted only once :func:`page_caption_ready` is true for the window
+    caption (the page has run and replaced the shell's bare ``Strata`` title), the
+    webview has rendered and the host answers. Before that caption appears the same
+    message hides the window and the process exits about 2.6 s later; after it the
+    message parks the window in the tray with the host on 47831 and any loaded model
+    still running. The window is then put back where it was (still hidden), so the
+    tray's "Open Strata" shows it on screen rather than at the off-screen spot.
+    Nothing is activated and the cursor is never moved. Returns True once the window
+    is hidden and the process is still alive.
     """
     if os.name != "nt" or not pid:
         return False
+    hook = None
+    user32 = None
     try:
         import ctypes
         from ctypes import wintypes
@@ -624,27 +703,133 @@ def close_app_window_to_tray(pid: int, *, wait_s: float = 20.0,
         post.restype = wintypes.BOOL
         user32.IsWindowVisible.argtypes = [wintypes.HWND]
         user32.IsWindowVisible.restype = wintypes.BOOL
-        deadline = time.monotonic() + max(0.1, wait_s)
-        handles: list[int] = []
-        while time.monotonic() < deadline:
-            handles = app_window_handles(pid)
-            if handles:
-                break
-            time.sleep(0.25)
-        if not handles:
-            return False
-        time.sleep(max(0.0, settle_s))
-        for hwnd in handles:
-            if post(hwnd, 0x0010, 0, 0):                 # WM_CLOSE
-                break
-        until = time.monotonic() + 5.0
-        while time.monotonic() < until:
-            if not any(user32.IsWindowVisible(hwnd) for hwnd in handles):
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        wintypes.UINT]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        no_activate = 0x1 | 0x4 | 0x10          # NOSIZE | NOZORDER | NOACTIVATE
+
+        def webview_rendered(hwnd: int) -> bool:
+            """True once Chromium has a render surface in the window, i.e. the page is up."""
+            seen = [False]
+            visitor = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+            def child(child_hwnd, _lparam):
+                name = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(child_hwnd, name, 64)
+                if name.value == "Chrome_RenderWidgetHostHWND":
+                    seen[0] = True
                 return True
+
+            user32.EnumChildWindows(hwnd, visitor(child), 0)
+            return seen[0]
+
+        home: list[tuple[int, int]] = []
+        moved: set[int] = set()
+
+        def move_off_screen(hwnd: int) -> None:
+            """Record where the shell put the window once, then keep it out of sight."""
+            if hwnd in moved:
+                return
+            if not home:
+                rect = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                home.append((rect.left, rect.top))
+            # Off-screen before the first paint, but still "shown" so the webview
+            # can finish attaching to it.
+            user32.SetWindowPos(hwnd, None, -32000, -32000, 0, 0, no_activate)
+            moved.add(hwnd)
+
+        event_proc_type = ctypes.WINFUNCTYPE(
+            None, wintypes.HANDLE, wintypes.DWORD, wintypes.HWND, ctypes.c_long,
+            ctypes.c_long, wintypes.DWORD, wintypes.DWORD)
+
+        def on_show(_hook, event, event_hwnd, obj_id, child_id, _thread, _when):
+            try:
+                if event != 0x8002 or obj_id != 0 or child_id != 0 or not event_hwnd:
+                    return
+                owner = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(event_hwnd, ctypes.byref(owner))
+                name = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(event_hwnd, name, 64)
+                if owner.value == pid and name.value == "Tauri Window":
+                    move_off_screen(int(event_hwnd))
+            except Exception:  # health: allow BLE001
+                return
+
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                   ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.SetWinEventHook.argtypes = [wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                                           event_proc_type, wintypes.DWORD, wintypes.DWORD,
+                                           wintypes.DWORD]
+        user32.SetWinEventHook.restype = wintypes.HANDLE
+        user32.UnhookWinEvent.argtypes = [wintypes.HANDLE]
+        user32.UnhookWinEvent.restype = wintypes.BOOL
+        user32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND,
+                                        wintypes.UINT, wintypes.UINT, wintypes.UINT]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.MsgWaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.c_void_p,
+                                                     wintypes.BOOL, wintypes.DWORD,
+                                                     wintypes.DWORD]
+        user32.MsgWaitForMultipleObjects.restype = wintypes.DWORD
+        event_proc = event_proc_type(on_show)
+        hook = user32.SetWinEventHook(0x8002, 0x8002, None, event_proc, pid, 0,
+                                      0x0000 | 0x0002)   # OUTOFCONTEXT | SKIPOWNPROCESS
+        if not hook:
+            hook = None
+
+        deadline = time.monotonic() + max(0.1, wait_s)
+        hwnd = 0
+        while time.monotonic() < deadline:
+            if hook is not None:
+                msg = wintypes.MSG()
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            handles = app_window_handles(pid, include_hidden=True)
+            if handles:
+                hwnd = handles[0]
+                move_off_screen(hwnd)
+                if (page_caption_ready(app_window_title(hwnd))
+                        and webview_rendered(hwnd) and port_open("127.0.0.1", 47831)):
+                    break
+            # Wakes at once for the hook event, else after 5 ms as the poll backstop.
+            user32.MsgWaitForMultipleObjects(0, None, False, 5, 0x04FF)
+        if not hwnd or not page_caption_ready(app_window_title(hwnd)):
+            return False
+        if not webview_rendered(hwnd) or not port_open("127.0.0.1", 47831):
+            return False
+        if not post(hwnd, 0x0010, 0, 0):             # WM_CLOSE
+            return False
+        until = time.monotonic() + 8.0
+        while time.monotonic() < until and user32.IsWindowVisible(hwnd):
+            time.sleep(0.05)
+        if user32.IsWindowVisible(hwnd):
+            return False
+        # A close that landed before the page was up hides the window and then lets
+        # the process exit a couple of seconds later; a parked app stays up.
+        settle = time.monotonic() + 4.0
+        while time.monotonic() < settle and process_alive(pid):
             time.sleep(0.2)
-        return False
+        if not process_alive(pid):
+            return False
+        if home:
+            # Back to where the shell placed it, still hidden, so opening it from
+            # the tray lands on screen instead of at the off-screen position.
+            user32.SetWindowPos(hwnd, None, home[0][0], home[0][1], 0, 0, no_activate)
+        return True
     except Exception:  # health: allow BLE001
         return False
+    finally:
+        if hook is not None:
+            try:
+                user32.UnhookWinEvent(hook)
+            except Exception:  # health: allow BLE001
+                pass
 
 
 def runtime_stop(home: Path | None, profile: str) -> tuple[bool, object]:

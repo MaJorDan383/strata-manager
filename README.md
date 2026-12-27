@@ -6,10 +6,14 @@ needs Strata starts the model instead of failing with a bare connection error.
 **App-first (v1.5.0, the default):** the start goes *through the Strata desktop app* —
 `strata_app.py` finds its host API on `127.0.0.1:47831`, launches `strata-desktop.exe`
 without activation when it is not running, and posts the app's own load job. The app has
-no "start in tray" switch, so the launch comes up minimized (`SW_SHOWMINNOACTIVE`, no
-focus steal) and the launcher immediately posts `WM_CLOSE` to its window — the window's
-own close button — which parks it in the tray (`shell-prefs.json` `tray: true`, read by
-the shell at start). The app then owns the
+no "start in tray" switch, so the launcher moves the shell's window off-screen the
+instant its show event fires (`EVENT_OBJECT_SHOW`, 5 ms poll backstop) and posts
+`WM_CLOSE` to it — the window's own close button — only once the page has put its
+version in the caption (`Strata vX · Engine Y`), the webview has rendered and the host
+answers. Posted before the caption appears the same close quits the app instead of
+parking it. With `shell-prefs.json` `tray: true` (read by the shell at start) the
+window then parks in the tray; its position is put back (still hidden) for the tray's
+"Open Strata". The app then owns the
 engine (`--die-with-pid`), so **its GUI and tray always know the loaded model** and its
 Unload/Stop buttons stay authoritative — the reason this plugin exists. The app host is
 also the stable OpenAI gateway for inference (`http://127.0.0.1:47831/v1`, same serving
@@ -155,6 +159,15 @@ empty (a model still loading, a swap in flight) the load-time sync re-probes —
 10 s apart — and gives up only after that window, instead of leaving the picker stale until
 some later turn happens to target Strata.
 
+**Selecting a Strata model as Hermes' main model loads it right away**, without waiting for
+the first turn. Hermes has no hook for a main-model assignment (the picker only writes
+`config.yaml`'s `model:` block), so the long-lived Hermes process (`gateway` / `serve`) runs
+a watcher: one `stat` of the config file every 1.5 s, and when the signature changes to a
+selection that belongs to Strata (provider slug, or the endpoint), the watcher runs the same
+start path as the hook with the selected model id — app first, headless as fallback. The
+selection present at plugin load is the baseline, so a plain Hermes boot with Strata already
+selected does not grab VRAM; `autostart: false` keeps the watcher quiet as well.
+
 ## Why the picker needs the sync
 
 A `providers.<slug>` row only live-probes `/v1/models` when it is the current provider (or
@@ -251,7 +264,7 @@ behaviour is unchanged.
 
 ```bash
 cd "$HERMES_HOME/plugins/strata-lifecycle"
-python tests_regress.py          # 190 checks, exit 1 on any failure
+python tests_regress.py          # 249 checks, exit 1 on any failure
 ```
 
 Offline: stubbed config, stubbed HTTP, stubbed process spawning. It never starts, stops or

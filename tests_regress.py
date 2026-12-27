@@ -1140,10 +1140,20 @@ def test_app_start_path() -> None:
         # loading" through the resident instance the app tracks.
         app_state.update(host=False, instances=[], external=[], installed=[])
         out = agent._ensure_running("http://127.0.0.1:18500/v1", "k")
-        check("app-start/spawned-app", "spawn-app" in calls, str(calls))
-        check("app-start/load-posted", "load:glimmer-gsq-rco-iq3_s" in calls, str(calls))
-        check("app-start/no-headless-while-app-owns", not spawned_headless, str(spawned_headless))
-        check("app-start/reports-loading", out is None, str(out))
+        checks = [("app-start/spawned-app", "spawn-app" in calls, str(calls)),
+                  ("app-start/load-posted", "load:glimmer-gsq-rco-iq3_s" in calls, str(calls)),
+                  ("app-start/no-headless-while-app-owns", not spawned_headless, str(spawned_headless)),
+                  ("app-start/reports-loading", out is None, str(out))]
+        for name, cond, detail in checks:
+            check(name, cond, detail)
+
+        # An explicit model (what the main-model watcher passes) overrides the configured one.
+        calls.clear()
+        app_state.update(host=False, instances=[], external=[], installed=[])
+        agent._LAST_APP_FAIL_AT = 0.0
+        agent._LAST_FAILED_START = 0.0
+        agent._ensure_running("http://127.0.0.1:18500/v1", "k", model="selected-model")
+        check("app-start/model-override", "load:selected-model" in calls, str(calls))
 
         # App already has a ready instance: no load job, the engine root is adopted.
         calls.clear()
@@ -1209,6 +1219,108 @@ def test_tray_parking() -> None:
     eq("tray/close-pid-zero", launch.close_app_window_to_tray(0), False)
     # Nothing here owns a Tauri window, so the wait ends without posting anything.
     eq("tray/no-tauri-window", launch.close_app_window_to_tray(os.getpid(), wait_s=0.1), False)
+    # A window that is not a Tauri window is ignored, hidden or not.
+    eq("tray/hidden-not-ours", launch.app_window_handles(os.getpid(), include_hidden=True), [])
+    # Only the page's own caption (with its version) proves the close will park;
+    # the shell's bare product title still closes the app.
+    eq("tray/caption-shell", launch.page_caption_ready("Strata"), False)
+    eq("tray/caption-empty", launch.page_caption_ready(""), False)
+    eq("tray/caption-page", launch.page_caption_ready("Strata v0.2.44 \u00b7 Engine 0.1.94"), True)
+    eq("tray/title-no-handle", launch.app_window_title(0), "")
+    eq("tray/alive-self", launch.process_alive(os.getpid()), True)
+    eq("tray/alive-no-pid", launch.process_alive(0), False)
+
+
+def test_main_model_watch() -> None:
+    """Picking a Strata model as Hermes' main model loads it without waiting for a turn."""
+    settings = {"provider": "strata", "base_url": "http://127.0.0.1:18500/v1",
+                "key_env": "STRATA_API_KEY", "autostart": True, "sync_models": True}
+    original = (agent._settings, agent._config_sig, agent._main_model_selection,
+                agent._spawn_preload, agent._ensure_running, agent._schedule_background_sync,
+                agent._api_key, agent._PRELOAD_IN_FLIGHT)
+    sig = [100]
+    selection = [("om-orcarouter", "deepseek/deepseek-v4", "https://orcarouter.example/v1")]
+    loads: list[str] = []
+    ensures: list[str] = []
+    agent._settings = lambda: dict(settings)
+    agent._config_sig = lambda: sig[0]
+    agent._main_model_selection = lambda: selection[0]
+    agent._spawn_preload = lambda model: loads.append(model)
+    agent._ensure_running = lambda base_url, key, model="": (
+        ensures.append(model) or "http://127.0.0.1:18500/v1")
+    agent._schedule_background_sync = lambda *a, **k: None
+    agent._api_key = lambda *_: "k"
+    try:
+        eq("watch/key-slug",
+           agent._selection_key("strata", "glimmer-x", "http://127.0.0.1:18500/v1", settings),
+           ("strata", "glimmer-x"))
+        eq("watch/key-endpoint",
+           agent._selection_key("custom", "glimmer-x", "http://127.0.0.1:18500/v1", settings),
+           ("custom", "glimmer-x"))
+        eq("watch/key-foreign",
+           agent._selection_key("openai", "gpt-5", "https://api.openai.com/v1", settings), None)
+        eq("watch/key-no-model", agent._selection_key("strata", "", "", settings), None)
+
+        state = agent._main_watch_state()
+        eq("watch/initial-quiet", agent._main_model_watch_tick(state), "")
+        eq("watch/initial-no-load", loads, [])
+
+        # The picker writes config.yaml: the main model is now one of Strata's.
+        sig[0] = 101
+        selection[0] = ("strata", "glimmer-gsq-rco-chips-iq3_xxs", "http://127.0.0.1:18500/v1")
+        eq("watch/loads-on-select", agent._main_model_watch_tick(state),
+           "glimmer-gsq-rco-chips-iq3_xxs")
+        eq("watch/load-called", loads, ["glimmer-gsq-rco-chips-iq3_xxs"])
+
+        # The plugin's own sync rewrites the same config: same selection, no reload.
+        sig[0] = 102
+        eq("watch/no-repeat-on-own-write", agent._main_model_watch_tick(state), "")
+        eq("watch/no-repeat-load", loads, ["glimmer-gsq-rco-chips-iq3_xxs"])
+
+        # Another provider selected: quiet. Picking Strata again loads again.
+        sig[0] = 103
+        selection[0] = ("openai-codex", "gpt-5-codex", "")
+        eq("watch/other-provider-quiet", agent._main_model_watch_tick(state), "")
+        sig[0] = 104
+        selection[0] = ("strata", "glimmer-gsq-rco-chips-iq3_xxs", "")
+        eq("watch/reselect-loads", agent._main_model_watch_tick(state),
+           "glimmer-gsq-rco-chips-iq3_xxs")
+        eq("watch/reselect-count", len(loads), 2)
+
+        # autostart off: the selection is remembered, nothing loads.
+        settings["autostart"] = False
+        sig[0] = 105
+        selection[0] = ("strata", "other-model", "")
+        eq("watch/autostart-off", agent._main_model_watch_tick(state), "")
+        eq("watch/autostart-off-load", len(loads), 2)
+
+        # No config change: the file is not even read.
+        settings["autostart"] = True
+        eq("watch/same-sig-skip", agent._main_model_watch_tick(state), "")
+        eq("watch/same-sig-no-load", len(loads), 2)
+
+        # The preload itself passes the selected model to the start path.
+        agent._preload_main_model("picked-model")
+        eq("watch/preload-passes-model", ensures, ["picked-model"])
+
+        # Only long-lived processes (gateway/serve) watch; a CLI run never does.
+        eq("watch/cli-no-watcher", agent._start_main_model_watch("cli"), False)
+
+        # The register context has process_role as a method (legacy) or a property (SDK).
+        class _MethodRole:
+            def process_role(self):
+                return "gateway"
+
+        class _PropRole:
+            process_role = "serve"
+
+        eq("watch/role-method", agent._ctx_process_role(_MethodRole()), "gateway")
+        eq("watch/role-property", agent._ctx_process_role(_PropRole()), "serve")
+        eq("watch/role-none", agent._ctx_process_role(object()), "")
+    finally:
+        (agent._settings, agent._config_sig, agent._main_model_selection,
+         agent._spawn_preload, agent._ensure_running, agent._schedule_background_sync,
+         agent._api_key, agent._PRELOAD_IN_FLIGHT) = original
 
 
 def test_package() -> None:
@@ -1243,7 +1355,7 @@ def main() -> int:
                test_provision, test_selection, test_adopt_endpoint, test_ensure_running,
                test_app_module, test_app_start_path,
                test_classification, test_turn_hooks, test_load_sync, test_dashboard,
-               test_package, test_tray_parking):
+               test_package, test_tray_parking, test_main_model_watch):
         try:
             fn()
         except Exception as exc:  # a crash is a failure, named

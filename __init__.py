@@ -111,6 +111,7 @@ _LAST_APP_FAIL_AT = 0.0
 _START_IN_FLIGHT = False
 _SYNC_IN_FLIGHT = False
 _UNLOAD_IN_FLIGHT = False
+_PRELOAD_IN_FLIGHT = False
 _LOAD_SYNC_DONE = threading.Event()
 _LAST_START_ERROR = ""
 _LAST_START_AT = 0.0
@@ -1043,8 +1044,11 @@ def _start_server(home: Path | None, profile: str) -> bool:
     return True
 
 
-def _ensure_running(base_url: str, key: str) -> str | None:
+def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     """Make sure Strata answers; start the model once if nothing is listening.
+
+    ``model`` names the id to load when a start is needed (the main-model watch passes
+    the model Hermes just selected); empty keeps the configured provider model.
 
     Returns the base URL that actually answers (``None`` on failure). The answer can be on
     another port than the configured one: the app serves 18500+, a headless
@@ -1121,7 +1125,7 @@ def _ensure_running(base_url: str, key: str) -> str | None:
                 _START_IN_FLIGHT = True
         if start_app:
             try:
-                model = str(_settings().get("model") or "") or \
+                model = str(model or "").strip() or str(_settings().get("model") or "") or \
                     _default_model_for_start(base_url, key)
                 if _start_via_app(home, model):
                     found = _wait_health(base_url, key, APP_LOAD_WAIT_S)
@@ -1764,8 +1768,159 @@ def _background_initial_sync() -> None:
         logger.debug("strata-lifecycle: initial sync failed", exc_info=True)
 
 
+# ───────────────────── main-model selection watch ─────────────────────
+# Hermes exposes no hook or route a plugin can subscribe to for a main-model assignment:
+# the picker POSTs /api/model/set, which only writes config.yaml's ``model:`` block. A
+# model chosen as the main model should start loading right then, not on the first turn
+# that targets it, so the long-lived Hermes process (gateway / desktop backend) polls the
+# config signature and runs the same start path the turn hook uses. One stat a second on
+# one file, and only a CHANGE acts: a plain Hermes boot with Strata already selected must
+# not grab VRAM by itself (same rule as the load-time probe).
+
+_MAIN_WATCH_INTERVAL_S = 1.5
+_MAIN_WATCH_NAME = "strata-lifecycle-main-model"
+
+
+def _main_model_selection() -> tuple[str, str, str]:
+    """``(provider, model, base_url)`` of Hermes' main model (config.yaml ``model:``)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+    except Exception:  # health: allow BLE001
+        return "", "", ""
+    block = cfg.get("model")
+    if isinstance(block, dict):
+        return (str(block.get("provider") or "").strip(),
+                str(block.get("default") or block.get("name") or "").strip(),
+                str(block.get("base_url") or "").strip())
+    if isinstance(block, str):
+        return "", block.strip(), ""
+    return "", "", ""
+
+
+def _selection_key(provider: str, model: str, base_url: str, settings: dict):
+    """``(provider, model)`` of a main-model selection that belongs to Strata, else None.
+
+    The provider slug is the usual match; the endpoint comparison catches a ``custom``
+    provider pointed at Strata's port (the same rule the turn hook uses).
+    """
+    model = (model or "").strip()
+    if not model:
+        return None
+    target = str(settings.get("provider") or DEFAULT_PROVIDER)
+    target_url = str(settings.get("base_url") or DEFAULT_BASE_URL)
+    if not _provider_matches(provider, base_url, target, target_url):
+        return None
+    return ((provider or "").strip().lower(), model)
+
+
+def _spawn_preload(model: str) -> None:
+    threading.Thread(target=_preload_main_model, args=(model,),
+                     name="strata-lifecycle-preload", daemon=True).start()
+
+
+def _preload_main_model(model: str) -> None:
+    """Start Strata (app first) and load the model Hermes just selected as its main one."""
+    global _PRELOAD_IN_FLIGHT
+    with _STATE_LOCK:
+        if _PRELOAD_IN_FLIGHT:
+            return
+        _PRELOAD_IN_FLIGHT = True
+    try:
+        settings = _settings()
+        if settings.get("autostart") is False:
+            return
+        provider = str(settings.get("provider") or DEFAULT_PROVIDER)
+        base_url = str(settings.get("base_url") or DEFAULT_BASE_URL).rstrip("/")
+        key = _api_key(str(settings.get("key_env") or DEFAULT_KEY_ENV))
+        logger.info("strata-lifecycle: main model selected (%s); loading it now", model)
+        found = _ensure_running(base_url, key, model=model)
+        if found and settings.get("sync_models") is not False:
+            _schedule_background_sync(found, key, provider)
+    except Exception:  # health: allow BLE001
+        logger.warning("strata-lifecycle: preload of %s failed", model, exc_info=True)
+    finally:
+        with _STATE_LOCK:
+            _PRELOAD_IN_FLIGHT = False
+
+
+def _main_watch_state() -> dict:
+    """Current config signature + selection: the baseline the next change is compared to."""
+    try:
+        settings = _settings()
+        key = _selection_key(*_main_model_selection(), settings)
+    except Exception:  # health: allow BLE001
+        key = None
+    return {"sig": _config_sig(), "key": key}
+
+
+def _main_model_watch_tick(state: dict) -> str:
+    """One watch step: the model id it started loading, or "" when nothing changed."""
+    sig = _config_sig()
+    if sig == state.get("sig"):
+        return ""
+    state["sig"] = sig
+    settings = _settings()
+    key = _selection_key(*_main_model_selection(), settings)
+    if key == state.get("key"):
+        state["key"] = key
+        return ""
+    state["key"] = key
+    if key is None or settings.get("autostart") is False:
+        return ""
+    try:
+        _spawn_preload(key[1])
+    except Exception:  # health: allow BLE001
+        logger.debug("strata-lifecycle: could not start the preload thread", exc_info=True)
+        return ""
+    return key[1]
+
+
+def _watch_main_model_selection() -> None:
+    state = _main_watch_state()
+    while True:
+        time.sleep(_MAIN_WATCH_INTERVAL_S)
+        try:
+            _main_model_watch_tick(state)
+        except Exception:  # health: allow BLE001
+            logger.debug("strata-lifecycle: main-model watch tick failed", exc_info=True)
+
+
+def _ctx_process_role(ctx) -> str:
+    """The Hermes process role of this plugin's host: ``gateway``, ``serve``, ``cli``...
+
+    The legacy register context exposes ``process_role`` as a method, the SDK host context
+    as a property; accept both (and a plain string, for tests).
+    """
+    role = getattr(ctx, "process_role", "")
+    if callable(role):
+        try:
+            role = role()
+        except Exception:  # health: allow BLE001
+            role = ""
+    return str(role or "").strip().lower()
+
+
+def _start_main_model_watch(role: str) -> bool:
+    """Start the config watcher once per process, for long-lived Hermes processes only.
+
+    ``gateway`` / ``serve`` are where a main-model pick lands and the processes that stay
+    up; a one-shot CLI run must not install a watcher. The thread-name check lets a
+    plugin reload in the same process reuse the watcher already running.
+    """
+    if role not in ("gateway", "serve"):
+        return False
+    if any(t.name == _MAIN_WATCH_NAME for t in threading.enumerate()):
+        return False
+    logger.info("strata-lifecycle: watching the main-model selection (%s)", role)
+    threading.Thread(target=_watch_main_model_selection, name=_MAIN_WATCH_NAME,
+                     daemon=True).start()
+    return True
+
+
 def register(ctx) -> None:
-    """Register the hooks and kick the one-shot catalog probe."""
+    """Register the hooks, kick the catalog probe and watch the main-model selection."""
     ctx.register_hook("pre_api_request", on_pre_api_request)
     ctx.register_hook("transform_api_error_classification",
                       on_transform_api_error_classification)
@@ -1774,5 +1929,10 @@ def register(ctx) -> None:
                          daemon=True).start()
     except Exception:  # health: allow BLE001
         logger.debug("strata-lifecycle: could not start initial sync thread", exc_info=True)
+    try:
+        _start_main_model_watch(_ctx_process_role(ctx))
+    except Exception:  # health: allow BLE001
+        logger.debug("strata-lifecycle: could not start the main-model watcher",
+                     exc_info=True)
     logger.info("strata-lifecycle registered (v%s, py%s)", MODULE_VERSION,
                 sys.version.split()[0])
