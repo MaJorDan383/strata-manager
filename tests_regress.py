@@ -1317,6 +1317,24 @@ def test_main_model_watch() -> None:
         eq("watch/role-method", agent._ctx_process_role(_MethodRole()), "gateway")
         eq("watch/role-property", agent._ctx_process_role(_PropRole()), "serve")
         eq("watch/role-none", agent._ctx_process_role(object()), "")
+
+        # A plugin reload leaves the previous load's watcher thread alive (Python cannot
+        # kill threads); it runs the old module's globals, i.e. whatever strata_launch.py
+        # it imported then. The new load retires it and starts its own.
+        import threading
+
+        def old_load_watcher():
+            while True:
+                time.sleep(0.02)
+
+        stale = threading.Thread(target=old_load_watcher, name=agent._MAIN_WATCH_NAME,
+                                 daemon=True)
+        stale.start()
+        time.sleep(0.05)
+        agent._retire_stale_watcher()
+        eq("watch/stale-retired", stale.is_alive(), False)
+        eq("watch/stale-slot-free",
+           any(t.name == agent._MAIN_WATCH_NAME for t in threading.enumerate()), False)
     finally:
         (agent._settings, agent._config_sig, agent._main_model_selection,
          agent._spawn_preload, agent._ensure_running, agent._schedule_background_sync,

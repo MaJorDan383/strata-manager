@@ -166,7 +166,9 @@ a watcher: one `stat` of the config file every 1.5 s, and when the signature cha
 selection that belongs to Strata (provider slug, or the endpoint), the watcher runs the same
 start path as the hook with the selected model id — app first, headless as fallback. The
 selection present at plugin load is the baseline, so a plain Hermes boot with Strata already
-selected does not grab VRAM; `autostart: false` keeps the watcher quiet as well.
+selected does not grab VRAM; `autostart: false` keeps the watcher quiet as well. A plugin
+reload retires the previous load's watcher thread (Python cannot kill threads, so the new
+load raises `SystemExit` inside it) and starts its own, which runs the code just loaded.
 
 ## Why the picker needs the sync
 
@@ -264,7 +266,7 @@ behaviour is unchanged.
 
 ```bash
 cd "$HERMES_HOME/plugins/strata-lifecycle"
-python tests_regress.py          # 249 checks, exit 1 on any failure
+python tests_regress.py          # 251 checks, exit 1 on any failure
 ```
 
 Offline: stubbed config, stubbed HTTP, stubbed process spawning. It never starts, stops or

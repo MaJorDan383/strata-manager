@@ -1902,16 +1902,48 @@ def _ctx_process_role(ctx) -> str:
     return str(role or "").strip().lower()
 
 
+def _retire_stale_watcher() -> None:
+    """End a watcher left by an earlier load of this module, then wait it out.
+
+    Hermes cannot stop a plugin's threads on reload (Python cannot kill a thread), so
+    without this the first load's watcher would stay the only one running -- on its old
+    module globals and its old copy of ``strata_launch`` -- and a selection change would
+    go through stale code. Raising ``SystemExit`` inside that thread ends its loop
+    without touching the host process.
+    """
+    stale = [t for t in threading.enumerate()
+             if t.name == _MAIN_WATCH_NAME and t.is_alive()
+             and getattr(t, "_target", None) is not _watch_main_model_selection]
+    if not stale:
+        return
+    try:
+        import ctypes
+
+        set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+        set_async_exc.argtypes = [ctypes.c_ulong, ctypes.py_object]
+        set_async_exc.restype = ctypes.c_int
+        for thread in stale:
+            ident = thread.ident
+            if ident:
+                set_async_exc(ctypes.c_ulong(ident), ctypes.py_object(SystemExit))
+        logger.info("strata-lifecycle: retired the previous main-model watcher")
+    except Exception:  # health: allow BLE001
+        logger.debug("strata-lifecycle: could not retire the previous watcher", exc_info=True)
+    for thread in stale:
+        thread.join(timeout=_MAIN_WATCH_INTERVAL_S + 1.0)
+
+
 def _start_main_model_watch(role: str) -> bool:
-    """Start the config watcher once per process, for long-lived Hermes processes only.
+    """Start the config watcher, for long-lived Hermes processes only.
 
     ``gateway`` / ``serve`` are where a main-model pick lands and the processes that stay
-    up; a one-shot CLI run must not install a watcher. The thread-name check lets a
-    plugin reload in the same process reuse the watcher already running.
+    up; a one-shot CLI run must not install a watcher. A reload in the same process
+    retires the previous load's watcher first, so the new one runs the code just loaded.
     """
     if role not in ("gateway", "serve"):
         return False
-    if any(t.name == _MAIN_WATCH_NAME for t in threading.enumerate()):
+    _retire_stale_watcher()
+    if any(t.name == _MAIN_WATCH_NAME and t.is_alive() for t in threading.enumerate()):
         return False
     logger.info("strata-lifecycle: watching the main-model selection (%s)", role)
     threading.Thread(target=_watch_main_model_selection, name=_MAIN_WATCH_NAME,
