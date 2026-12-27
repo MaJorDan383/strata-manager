@@ -13,7 +13,9 @@ version in the caption (`Strata vX · Engine Y`), the webview has rendered and t
 answers. Posted before the caption appears the same close quits the app instead of
 parking it. With `shell-prefs.json` `tray: true` (read by the shell at start) the
 window then parks in the tray; its position is put back (still hidden) for the tray's
-"Open Strata". The app then owns the
+"Open Strata". The move only ever targets a shown window, so "home" is the shell's final
+placement; if the page never becomes ready the window is put back the same way, leaving
+it visible rather than stuck off-screen. The app then owns the
 engine (`--die-with-pid`), so **its GUI and tray always know the loaded model** and its
 Unload/Stop buttons stay authoritative — the reason this plugin exists. The app host is
 also the stable OpenAI gateway for inference (`http://127.0.0.1:47831/v1`, same serving
@@ -166,7 +168,10 @@ a watcher: one `stat` of the config file every 1.5 s, and when the signature cha
 selection that belongs to Strata (provider slug, or the endpoint), the watcher runs the same
 start path as the hook with the selected model id — app first, headless as fallback. The
 selection present at plugin load is the baseline, so a plain Hermes boot with Strata already
-selected does not grab VRAM; `autostart: false` keeps the watcher quiet as well. A plugin
+selected does not grab VRAM; `autostart: false` keeps the watcher quiet as well. A pick
+that arrives while the previous load is still starting is queued (latest selection wins),
+and when the app already serves a different Strata model the selected one is loaded
+instead of the old endpoint being adopted. A plugin
 reload retires the previous load's watcher thread (Python cannot kill threads, so the new
 load raises `SystemExit` inside it) and starts its own, which runs the code just loaded.
 
@@ -266,7 +271,7 @@ behaviour is unchanged.
 
 ```bash
 cd "$HERMES_HOME/plugins/strata-lifecycle"
-python tests_regress.py          # 251 checks, exit 1 on any failure
+python tests_regress.py          # 265 checks, exit 1 on any failure
 ```
 
 Offline: stubbed config, stubbed HTTP, stubbed process spawning. It never starts, stops or

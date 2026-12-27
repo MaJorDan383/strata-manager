@@ -112,6 +112,7 @@ _START_IN_FLIGHT = False
 _SYNC_IN_FLIGHT = False
 _UNLOAD_IN_FLIGHT = False
 _PRELOAD_IN_FLIGHT = False
+_PRELOAD_DESIRED = ""
 _LOAD_SYNC_DONE = threading.Event()
 _LAST_START_ERROR = ""
 _LAST_START_AT = 0.0
@@ -942,6 +943,30 @@ def _default_model_for_start(base_url: str, key: str) -> str:
     return ""
 
 
+def _instance_model_id(inst: object) -> str:
+    """The model id an app instance (``/api/native``) serves: its API id, else its model."""
+    if not isinstance(inst, dict):
+        return ""
+    for key in ("apiModelId", "model"):
+        value = str(inst.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _instance_model_matches(inst: object, model: str) -> bool:
+    """True when *inst* serves *model*; also when the instance (or request) names none.
+
+    Only a KNOWN different model is a mismatch (a missing field must not make the plugin
+    reload a model that is already serving).
+    """
+    want = (model or "").strip().lower()
+    if not want:
+        return True
+    served = _instance_model_id(inst).lower()
+    return not served or served == want
+
+
 def _start_via_app(home: Path | None, model: str) -> bool:
     """Make the desktop app load ``model``, returning False when the app cannot.
 
@@ -980,8 +1005,12 @@ def _start_via_app(home: Path | None, model: str) -> bool:
         logger.info("strata-lifecycle: Strata app host is up on %s", root)
 
     state = app.app_state(root)
-    if app.ready_instance(state) is not None:
-        return True                                   # the app already has a model ready
+    ready = app.ready_instance(state)
+    if ready is not None:
+        if _instance_model_matches(ready, model):
+            return True                               # the app already has the model ready
+        logger.info("strata-lifecycle: the app has %s ready; loading %s instead",
+                    _instance_model_id(ready), model)
 
     # A headless instance blocks the app's load only when it still holds the ports: if no
     # healthy engine answers anywhere, a stale record is all that is left -- clear it.
@@ -995,7 +1024,8 @@ def _start_via_app(home: Path | None, model: str) -> bool:
             logger.warning("strata-lifecycle: runtime cleanup refused: %s", payload)
         state = app.app_state(root)
 
-    if app.resident_instance(state) is not None:
+    resident = app.resident_instance(state)
+    if resident is not None and _instance_model_matches(resident, model):
         return True                                   # already loading; the app owns it now
 
     if not model:
@@ -1074,7 +1104,20 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
         idle_app_root = _app_host_idle(base_url, key)
 
     found = _first_healthy(base_url, key)
-    if found and idle_app_root is None:
+    # The selected main model can differ from the one the app already serves (another
+    # Strata model picked in Hermes): a healthy endpoint is then not enough -- ask the
+    # app to load the selected model instead of adopting the old one.
+    stale_app_model = ""
+    if found and model and _host_port(found)[1] == APP_HOST_PORT:
+        state = _app().app_state(_api_root(found), timeout=1.5)
+        inst = _app().ready_instance(state) or _app().resident_instance(state)
+        served = _instance_model_id(inst)
+        if not _instance_model_matches(inst, model):
+            stale_app_model = served
+            logger.info("strata-lifecycle: the app serves %s, not the selected %s; "
+                        "asking it to load %s", served, model, model)
+
+    if found and idle_app_root is None and not stale_app_model:
         _BOUND_UNHEALTHY_UNTIL = 0.0
         # A server that answers now supersedes any earlier failed start: without
         # this the chip's diagnostics kept showing the old error (and
@@ -1089,7 +1132,7 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     # App host up but its engine was idle-stopped: the port is open and /health is the
     # SPA shell, so the generic "bound but unhealthy" backoff below would wrongly block
     # the reload. Detect this specific state and load through the app instead.
-    if idle_app_root is None and launcher.port_open(host, port):
+    if idle_app_root is None and not stale_app_model and launcher.port_open(host, port):
         now = time.monotonic()
         if now < _BOUND_UNHEALTHY_UNTIL:
             logger.debug("strata-lifecycle: %s:%s was recently unhealthy; not waiting again",
@@ -1816,17 +1859,30 @@ def _selection_key(provider: str, model: str, base_url: str, settings: dict):
 
 
 def _spawn_preload(model: str) -> None:
-    threading.Thread(target=_preload_main_model, args=(model,),
-                     name="strata-lifecycle-preload", daemon=True).start()
+    """Queue *model* for loading; a newer selection replaces an older unstarted one.
 
-
-def _preload_main_model(model: str) -> None:
-    """Start Strata (app first) and load the model Hermes just selected as its main one."""
-    global _PRELOAD_IN_FLIGHT
+    A selection can arrive while the previous load is still starting (ensure_running
+    can wait up to APP_LOAD_WAIT_S). Returning early on the in-flight guard would drop
+    it, so the latest selection is remembered and the worker loads it next.
+    """
+    global _PRELOAD_DESIRED, _PRELOAD_IN_FLIGHT
     with _STATE_LOCK:
+        _PRELOAD_DESIRED = model
         if _PRELOAD_IN_FLIGHT:
             return
         _PRELOAD_IN_FLIGHT = True
+    try:
+        threading.Thread(target=_preload_main_model, name="strata-lifecycle-preload",
+                         daemon=True).start()
+    except Exception:  # health: allow BLE001
+        with _STATE_LOCK:
+            _PRELOAD_DESIRED = ""
+            _PRELOAD_IN_FLIGHT = False
+        raise
+
+
+def _preload_one(model: str) -> None:
+    """Start Strata (app first) and load *model*; raises nothing to the worker loop."""
     try:
         settings = _settings()
         if settings.get("autostart") is False:
@@ -1840,9 +1896,32 @@ def _preload_main_model(model: str) -> None:
             _schedule_background_sync(found, key, provider)
     except Exception:  # health: allow BLE001
         logger.warning("strata-lifecycle: preload of %s failed", model, exc_info=True)
+
+
+def _preload_main_model(model: str = "") -> None:
+    """Load the model Hermes just selected as its main one; then any newer selection.
+
+    The worker drains ``_PRELOAD_DESIRED`` after each load, so a second pick made while
+    the first was still loading is honored (last selection wins).
+    """
+    global _PRELOAD_DESIRED, _PRELOAD_IN_FLIGHT
+    pending = (model or "").strip()
+    completed = False
+    try:
+        while True:
+            with _STATE_LOCK:
+                if _PRELOAD_DESIRED:
+                    pending, _PRELOAD_DESIRED = _PRELOAD_DESIRED, ""
+                if not pending:
+                    _PRELOAD_IN_FLIGHT = False
+                    completed = True
+                    return
+            _preload_one(pending)
+            pending = ""
     finally:
-        with _STATE_LOCK:
-            _PRELOAD_IN_FLIGHT = False
+        if not completed:
+            with _STATE_LOCK:
+                _PRELOAD_IN_FLIGHT = False
 
 
 def _main_watch_state() -> dict:

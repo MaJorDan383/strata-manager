@@ -1058,6 +1058,15 @@ def test_app_module() -> None:
     ]})["id"], "loaded-one")
     eq("app/external", app.external_running(state), [{"port": 8080, "model": "headless-one"}])
     eq("app/external-none", app.external_running({}), [])
+    # Model identity of an app instance: the Hermes-facing API id first, then its model.
+    eq("app/model-id-api", agent._instance_model_id({"model": "m1", "apiModelId": "api-m"}),
+       "api-m")
+    eq("app/model-id-fallback", agent._instance_model_id({"model": "m1"}), "m1")
+    eq("app/model-id-none", agent._instance_model_id(None), "")
+    eq("app/model-match-none", agent._instance_model_matches(None, "x"), True)
+    eq("app/model-match-unknown", agent._instance_model_matches({"id": "i"}, "x"), True)
+    eq("app/model-match-equal", agent._instance_model_matches({"model": "X"}, "x"), True)
+    eq("app/model-match-differs", agent._instance_model_matches({"model": "a"}, "b"), False)
     eq("app/installed", app.installed_ids(state),
        ["glimmer-gsq-rco-iq3_s", "qwen4-35b-a3b-balanced"])
     eq("app/installed-empty", app.installed_ids({}), [])
@@ -1091,8 +1100,12 @@ def test_app_start_path() -> None:
         calls.append(f"load:{model}")
         code, payload = app_state["load_code"]
         if code in (200, 202):        # the app registers the instance as soon as it accepts
+            # a swap: the previously ready instance is released for the new model
+            app_state["instances"] = [i for i in app_state["instances"]
+                                      if str(i.get("status")) != "ready"]
             app_state["instances"].append({"id": "new-1", "status": "loading",
-                                           "model": model, "port": 18500})
+                                           "model": model, "apiModelId": model,
+                                           "port": 18500})
         return code, payload
 
     def fake_spawn_app(home, log_path=None):
@@ -1169,6 +1182,42 @@ def test_app_start_path() -> None:
         check("app-start/no-duplicate-load", not any(c.startswith("load:") for c in calls),
               str(calls))
 
+        # The app already serves a DIFFERENT model than the one selected: it is not
+        # adopted; the app is asked to load the selected model instead.
+        calls.clear()
+        app_state.update(
+            host=True, installed=["old-model", "new-model"], external=[],
+            open_ports={47831}, load_code=(202, {"id": "job-2"}),
+            instances=[{"id": "i1", "status": "ready", "phase": "idle",
+                        "model": "old-model", "apiModelId": "old-model", "port": 18500}])
+        saved_settings = agent._settings
+        agent._settings = lambda: {"provider": "strata", "prefer_app": True,
+                                   "base_url": "http://127.0.0.1:47831/v1",
+                                   "model": "old-model"}
+        agent._LAST_APP_FAIL_AT = 0.0
+        agent._LAST_FAILED_START = 0.0
+        out = agent._ensure_running("http://127.0.0.1:47831/v1", "k", model="new-model")
+        agent._settings = saved_settings
+        check("app-start/switch-loads-selected", "load:new-model" in calls, str(calls))
+        eq("app-start/switch-adopts", out, "http://127.0.0.1:47831/v1")
+
+        # The selected model is the one already ready: no reload job is posted.
+        calls.clear()
+        app_state.update(
+            host=True, installed=["new-model"], external=[],
+            open_ports={47831}, load_code=(202, {"id": "job-2"}),
+            instances=[{"id": "i2", "status": "ready", "phase": "idle",
+                        "model": "new-model", "apiModelId": "new-model", "port": 18500}])
+        saved_settings = agent._settings
+        agent._settings = lambda: {"provider": "strata", "prefer_app": True,
+                                   "base_url": "http://127.0.0.1:47831/v1",
+                                   "model": "new-model"}
+        out = agent._ensure_running("http://127.0.0.1:47831/v1", "k", model="new-model")
+        agent._settings = saved_settings
+        check("app-start/same-model-no-reload", not any(c.startswith("load:") for c in calls),
+              str(calls))
+        eq("app-start/same-model-adopts", out, "http://127.0.0.1:47831/v1")
+
         # App refuses the load job: headless fallback still starts this turn.
         calls.clear()
         app_state.update(host=True, instances=[], external=[], open_ports=set(),
@@ -1233,11 +1282,14 @@ def test_tray_parking() -> None:
 
 def test_main_model_watch() -> None:
     """Picking a Strata model as Hermes' main model loads it without waiting for a turn."""
+    import threading
+
     settings = {"provider": "strata", "base_url": "http://127.0.0.1:18500/v1",
                 "key_env": "STRATA_API_KEY", "autostart": True, "sync_models": True}
     original = (agent._settings, agent._config_sig, agent._main_model_selection,
                 agent._spawn_preload, agent._ensure_running, agent._schedule_background_sync,
-                agent._api_key, agent._PRELOAD_IN_FLIGHT)
+                agent._api_key, agent._PRELOAD_IN_FLIGHT, agent._PRELOAD_DESIRED)
+    orig_spawn_preload = agent._spawn_preload
     sig = [100]
     selection = [("om-orcarouter", "deepseek/deepseek-v4", "https://orcarouter.example/v1")]
     loads: list[str] = []
@@ -1303,6 +1355,34 @@ def test_main_model_watch() -> None:
         agent._preload_main_model("picked-model")
         eq("watch/preload-passes-model", ensures, ["picked-model"])
 
+        # A pick that arrives while the previous load is still starting must not be
+        # dropped: the worker queues it and loads the latest selection next.
+        gate = threading.Event()
+        started = threading.Event()
+        seen: list[str] = []
+
+        def slow_ensure(base_url, key, model=""):
+            seen.append(model)
+            started.set()
+            gate.wait(3.0)
+            return "http://127.0.0.1:18500/v1"
+
+        agent._ensure_running = slow_ensure
+        agent._spawn_preload = orig_spawn_preload
+        agent._spawn_preload("first-model")
+        check("watch/queue-first-started", started.wait(2.0))
+        agent._spawn_preload("second-model")
+        agent._spawn_preload("third-model")
+        gate.set()
+        until = time.monotonic() + 2.0
+        while time.monotonic() < until and seen != ["first-model", "third-model"]:
+            time.sleep(0.01)
+        eq("watch/queue-latest-wins", seen, ["first-model", "third-model"])
+        until = time.monotonic() + 2.0
+        while time.monotonic() < until and agent._PRELOAD_IN_FLIGHT:
+            time.sleep(0.01)
+        eq("watch/queue-worker-done", agent._PRELOAD_IN_FLIGHT, False)
+
         # Only long-lived processes (gateway/serve) watch; a CLI run never does.
         eq("watch/cli-no-watcher", agent._start_main_model_watch("cli"), False)
 
@@ -1321,8 +1401,6 @@ def test_main_model_watch() -> None:
         # A plugin reload leaves the previous load's watcher thread alive (Python cannot
         # kill threads); it runs the old module's globals, i.e. whatever strata_launch.py
         # it imported then. The new load retires it and starts its own.
-        import threading
-
         def old_load_watcher():
             while True:
                 time.sleep(0.02)
@@ -1338,7 +1416,7 @@ def test_main_model_watch() -> None:
     finally:
         (agent._settings, agent._config_sig, agent._main_model_selection,
          agent._spawn_preload, agent._ensure_running, agent._schedule_background_sync,
-         agent._api_key, agent._PRELOAD_IN_FLIGHT) = original
+         agent._api_key, agent._PRELOAD_IN_FLIGHT, agent._PRELOAD_DESIRED) = original
 
 
 def test_package() -> None:
