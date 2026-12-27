@@ -337,6 +337,30 @@ def port_open(host: str, port: int, timeout: float = 0.35) -> bool:
         return False
 
 
+def app_native_ready(port: int = 47831, timeout: float = 1.0) -> bool:
+    """True once the app host's own native state is available (``GET /api/native``).
+
+    The host binds its port in the first second, but ``/api/native`` stays unavailable
+    while the host runs its startup engine/model checks (and while it retries a check
+    that failed) -- 6 to 12+ s on this machine. The page writes its version into the
+    caption before that settles, so a caption alone is not the app's readiness; a
+    ``WM_CLOSE`` sent in that window quits the app instead of parking it to the tray.
+    """
+    import urllib.request
+
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/api/native",
+                                     headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read()
+            if resp.status != 200:
+                return False
+        state = json.loads(body.decode("utf-8", errors="replace"))
+        return isinstance(state, dict) and state.get("available") is True
+    except Exception:  # health: allow BLE001 -- refused/timeout/garbled all mean "not ready"
+        return False
+
+
 def _last_json_line(text: str) -> object | None:
     """The CLI prints exactly one JSON object per ``--output json`` call, on its own line."""
     for line in reversed((text or "").splitlines()):
@@ -679,14 +703,17 @@ def close_app_window_to_tray(pid: int, *, wait_s: float = 45.0) -> bool:
     WebView2 is attaching to it fails webview creation with ``0x800700AA`` and leaves
     the app with no page.
 
-    ``WM_CLOSE`` is posted only once :func:`page_caption_ready` is true for the window
-    caption (the page has run and replaced the shell's bare ``Strata`` title), the
-    webview has rendered and the host answers. Before that caption appears the same
-    message hides the window and the process exits about 2.6 s later; after it the
-    message parks the window in the tray with the host on 47831 and any loaded model
-    still running. The window is then put back where it was (still hidden), so the
-    tray's "Open Strata" shows it on screen rather than at the off-screen spot. If the
-    page never becomes ready the window is likewise put back, which leaves it visible
+    ``WM_CLOSE`` is posted only once the app is genuinely up: its caption carries the
+    version (the page has run and replaced the shell's bare ``Strata`` title), the
+    webview has rendered, the host answers on 47831, and the host's own state is settled
+    (:func:`app_native_ready` -- ``GET /api/native`` returns ``available: true`` after
+    the startup engine/model checks and any retry of a failed check). The page caption
+    alone is set seconds before that settles; a close sent in between quits the app
+    instead of parking it, which is how a chip-triggered load used to flash and vanish.
+    Once ready, ``WM_CLOSE`` parks the window in the tray with the host on 47831 and any
+    loaded model still running. The window is then put back where it was (still hidden),
+    so the tray's "Open Strata" shows it on screen rather than at the off-screen spot. If
+    the app never becomes ready the window is likewise put back, which leaves it visible
     at the shell's position instead of stuck off-screen. Nothing is activated and the
     cursor is never moved. Returns True once the window is hidden and the process is
     still alive.
@@ -813,13 +840,15 @@ def close_app_window_to_tray(pid: int, *, wait_s: float = 45.0) -> bool:
             if hwnd and user32.IsWindowVisible(hwnd):
                 move_off_screen(hwnd)
             if (hwnd and page_caption_ready(app_window_title(hwnd))
-                    and webview_rendered(hwnd) and port_open("127.0.0.1", 47831)):
+                    and webview_rendered(hwnd) and port_open("127.0.0.1", 47831)
+                    and app_native_ready(47831)):
                 break
             # Wakes at once for the hook event, else after 5 ms as the poll backstop.
             user32.MsgWaitForMultipleObjects(0, None, False, 5, 0x04FF)
         if not hwnd or not page_caption_ready(app_window_title(hwnd)):
             return False
-        if not webview_rendered(hwnd) or not port_open("127.0.0.1", 47831):
+        if (not webview_rendered(hwnd) or not port_open("127.0.0.1", 47831)
+                or not app_native_ready(47831)):
             return False
         if not post(hwnd, 0x0010, 0, 0):             # WM_CLOSE
             return False

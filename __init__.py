@@ -103,10 +103,20 @@ APP_LOAD_WAIT_S = 26.0
 APP_READY_WAIT_S = 240.0
 #: How long a freshly spawned app has to bring its host API up before the start falls
 #: back to the headless path.
-APP_HOST_WAIT_S = 20.0
+APP_HOST_WAIT_S = 45.0
 
 _STATE_LOCK = threading.Lock()
 _LAST_FAILED_START = 0.0
+
+
+class _WatcherRetired(BaseException):
+    """Raised inside a previous module load's watcher thread to end it on plugin reload.
+
+    A ``BaseException`` so the watcher loop's own ``except Exception`` guards do not
+    swallow it; the loop catches it explicitly and returns, so the thread ends without
+    reaching Python's unhandled-exception hook (which logged the old ``SystemExit`` as a
+    gateway crash on every reload).
+    """
 _LAST_APP_FAIL_AT = 0.0
 _START_IN_FLIGHT = False
 _SYNC_IN_FLIGHT = False
@@ -1958,12 +1968,15 @@ def _main_model_watch_tick(state: dict) -> str:
 
 def _watch_main_model_selection() -> None:
     state = _main_watch_state()
-    while True:
-        time.sleep(_MAIN_WATCH_INTERVAL_S)
-        try:
-            _main_model_watch_tick(state)
-        except Exception:  # health: allow BLE001
-            logger.debug("strata-lifecycle: main-model watch tick failed", exc_info=True)
+    try:
+        while True:
+            time.sleep(_MAIN_WATCH_INTERVAL_S)
+            try:
+                _main_model_watch_tick(state)
+            except Exception:  # health: allow BLE001
+                logger.debug("strata-lifecycle: main-model watch tick failed", exc_info=True)
+    except _WatcherRetired:
+        return
 
 
 def _ctx_process_role(ctx) -> str:
@@ -1987,8 +2000,8 @@ def _retire_stale_watcher() -> None:
     Hermes cannot stop a plugin's threads on reload (Python cannot kill a thread), so
     without this the first load's watcher would stay the only one running -- on its old
     module globals and its old copy of ``strata_launch`` -- and a selection change would
-    go through stale code. Raising ``SystemExit`` inside that thread ends its loop
-    without touching the host process.
+    go through stale code. Raising :class:`_WatcherRetired` inside that thread ends its
+    loop without touching the host process.
     """
     stale = [t for t in threading.enumerate()
              if t.name == _MAIN_WATCH_NAME and t.is_alive()
@@ -2004,7 +2017,7 @@ def _retire_stale_watcher() -> None:
         for thread in stale:
             ident = thread.ident
             if ident:
-                set_async_exc(ctypes.c_ulong(ident), ctypes.py_object(SystemExit))
+                set_async_exc(ctypes.c_ulong(ident), ctypes.py_object(_WatcherRetired))
         logger.info("strata-lifecycle: retired the previous main-model watcher")
     except Exception:  # health: allow BLE001
         logger.debug("strata-lifecycle: could not retire the previous watcher", exc_info=True)

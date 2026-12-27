@@ -8,14 +8,19 @@ needs Strata starts the model instead of failing with a bare connection error.
 without activation when it is not running, and posts the app's own load job. The app has
 no "start in tray" switch, so the launcher moves the shell's window off-screen the
 instant its show event fires (`EVENT_OBJECT_SHOW`, 5 ms poll backstop) and posts
-`WM_CLOSE` to it — the window's own close button — only once the page has put its
-version in the caption (`Strata vX · Engine Y`), the webview has rendered and the host
-answers. Posted before the caption appears the same close quits the app instead of
-parking it. With `shell-prefs.json` `tray: true` (read by the shell at start) the
+`WM_CLOSE` to it — the window's own close button — only once the app is genuinely up:
+the page has put its version in the caption (`Strata vX`), the webview has rendered, the
+host answers on 47831, **and** the host's own `GET /api/native` reports
+`available: true`. The caption alone appears seconds before that settles (the host
+spends 6–12+ s on startup engine/model checks, longer when it retries a failed check);
+a close sent in that window quits the app instead of parking it, which is why a
+chip-triggered load used to flash and vanish while `/api/native` never came up.
+With `shell-prefs.json` `tray: true` (read by the shell at start) the
 window then parks in the tray; its position is put back (still hidden) for the tray's
 "Open Strata". The move only ever targets a shown window, so "home" is the shell's final
-placement; if the page never becomes ready the window is put back the same way, leaving
-it visible rather than stuck off-screen. The app then owns the
+placement; if the app never becomes ready the window is put back the same way, leaving
+it visible rather than stuck off-screen. The loaded model keeps running in the
+background behind the parked window. The app then owns the
 engine (`--die-with-pid`), so **its GUI and tray always know the loaded model** and its
 Unload/Stop buttons stay authoritative — the reason this plugin exists. The app host is
 also the stable OpenAI gateway for inference (`http://127.0.0.1:47831/v1`, same serving
@@ -271,7 +276,7 @@ behaviour is unchanged.
 
 ```bash
 cd "$HERMES_HOME/plugins/strata-lifecycle"
-python tests_regress.py          # 265 checks, exit 1 on any failure
+python tests_regress.py          # 270 checks, exit 1 on any failure
 ```
 
 Offline: stubbed config, stubbed HTTP, stubbed process spawning. It never starts, stops or

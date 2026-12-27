@@ -869,7 +869,7 @@ def _app_load_worker(model: str) -> None:
             if not ok:
                 _set_busy(loading=False, phase="error", error=error)
                 return
-            deadline = time.time() + 20.0
+            deadline = time.time() + 45.0
             while time.time() < deadline:
                 app_root, _state = _app_state(fresh=True)
                 if app_root:
@@ -877,7 +877,7 @@ def _app_load_worker(model: str) -> None:
                 time.sleep(0.5)
             if not app_root:
                 _set_busy(loading=False, phase="error",
-                          error="the Strata app host did not answer within 20s")
+                          error="the Strata app did not become ready within 45s")
                 return
 
         _set_busy(loading=True, phase="loading", target=model, error="")

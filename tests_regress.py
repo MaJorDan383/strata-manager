@@ -1235,7 +1235,7 @@ def test_app_start_path() -> None:
         agent._health = original_health
         agent._strata_home = original_home
         agent._discover_profile = original_profile
-        agent.APP_HOST_WAIT_S = 20.0
+        agent.APP_HOST_WAIT_S = 45.0
         agent.APP_LOAD_WAIT_S = 26.0
         agent._LAST_APP_FAIL_AT = 0.0
         agent._LAST_FAILED_START = 0.0
@@ -1278,6 +1278,42 @@ def test_tray_parking() -> None:
     eq("tray/title-no-handle", launch.app_window_title(0), "")
     eq("tray/alive-self", launch.process_alive(os.getpid()), True)
     eq("tray/alive-no-pid", launch.process_alive(0), False)
+
+    # The park close also waits for the host's own native state: /api/native stays down
+    # while startup engine/model checks run (and while a failed check is retried), and a
+    # close before it settles quits the app instead of parking it.
+    import http.server
+    import threading
+
+    class _Native(http.server.BaseHTTPRequestHandler):
+        replies = [(503, b'{"error":"starting"}'),
+                   (200, b'{"available":false,"error":"No Strata engine"}'),
+                   (200, b'{"available":true,"instances":[]}'),
+                   (200, b'{"available":true,"instances":[]}')]
+
+        def do_GET(self):  # noqa: N802
+            code, body = self.replies.pop(0)
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Native)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        eq("tray/native-503", launch.app_native_ready(port, timeout=0.5), False)
+        eq("tray/native-not-available", launch.app_native_ready(port, timeout=0.5), False)
+        eq("tray/native-available", launch.app_native_ready(port, timeout=0.5), True)
+        eq("tray/native-available-again", launch.app_native_ready(port, timeout=0.5), True)
+        eq("tray/native-no-server", launch.app_native_ready(1, timeout=0.2), False)
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def test_main_model_watch() -> None:
@@ -1402,8 +1438,11 @@ def test_main_model_watch() -> None:
         # kill threads); it runs the old module's globals, i.e. whatever strata_launch.py
         # it imported then. The new load retires it and starts its own.
         def old_load_watcher():
-            while True:
-                time.sleep(0.02)
+            try:
+                while True:
+                    time.sleep(0.02)
+            except agent._WatcherRetired:
+                return
 
         stale = threading.Thread(target=old_load_watcher, name=agent._MAIN_WATCH_NAME,
                                  daemon=True)
