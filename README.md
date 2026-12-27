@@ -5,8 +5,11 @@ needs Strata starts the model instead of failing with a bare connection error.
 
 **App-first (v1.5.0, the default):** the start goes *through the Strata desktop app* —
 `strata_app.py` finds its host API on `127.0.0.1:47831`, launches `strata-desktop.exe`
-minimized without activation when it is not running (`SW_SHOWMINNOACTIVE`: no focus
-steal, no foreground raise), and posts the app's own load job. The app then owns the
+without activation when it is not running, and posts the app's own load job. The app has
+no "start in tray" switch, so the launch comes up minimized (`SW_SHOWMINNOACTIVE`, no
+focus steal) and the launcher immediately posts `WM_CLOSE` to its window — the window's
+own close button — which parks it in the tray (`shell-prefs.json` `tray: true`, read by
+the shell at start). The app then owns the
 engine (`--die-with-pid`), so **its GUI and tray always know the loaded model** and its
 Unload/Stop buttons stay authoritative — the reason this plugin exists. The app host is
 also the stable OpenAI gateway for inference (`http://127.0.0.1:47831/v1`, same serving

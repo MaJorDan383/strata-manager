@@ -1185,6 +1185,32 @@ def test_app_start_path() -> None:
 # ── package wiring ──────────────────────────────────────────────────────────
 
 
+def test_tray_parking() -> None:
+    """The tray-only launch: pref lookup, window lookup, and the guard rails."""
+    with tempfile.TemporaryDirectory() as raw:
+        tmp = Path(raw)
+        prefs = tmp / "shell-prefs.json"
+        env = {"STRATA_DESKTOP_DATA_DIR": str(tmp)}
+        eq("tray/data-dir-override", launch.desktop_data_dir(env), tmp)
+        eq("tray/data-dir-localappdata", launch.desktop_data_dir({"LOCALAPPDATA": str(tmp)}),
+           tmp / "Strata")
+        eq("tray/missing-prefs", launch.tray_enabled(env), False)
+        prefs.write_text('{"port": 0, "tray": true, "language": "en"}', encoding="utf-8")
+        eq("tray/pref-on", launch.tray_enabled(env), True)
+        # BOM tolerated (the shell writes .NET-style files in some versions)
+        prefs.write_text('\ufeff{"tray": true}', encoding="utf-8")
+        eq("tray/pref-on-bom", launch.tray_enabled(env), True)
+        prefs.write_text('{"tray": false}', encoding="utf-8")
+        eq("tray/pref-off", launch.tray_enabled(env), False)
+        prefs.write_text('not json', encoding="utf-8")
+        eq("tray/pref-broken", launch.tray_enabled(env), False)
+
+    eq("tray/windows-pid-zero", launch.app_window_handles(0), [])
+    eq("tray/close-pid-zero", launch.close_app_window_to_tray(0), False)
+    # Nothing here owns a Tauri window, so the wait ends without posting anything.
+    eq("tray/no-tauri-window", launch.close_app_window_to_tray(os.getpid(), wait_s=0.1), False)
+
+
 def test_package() -> None:
     import yaml
 
@@ -1217,7 +1243,7 @@ def main() -> int:
                test_provision, test_selection, test_adopt_endpoint, test_ensure_running,
                test_app_module, test_app_start_path,
                test_classification, test_turn_hooks, test_load_sync, test_dashboard,
-               test_package):
+               test_package, test_tray_parking):
         try:
             fn()
         except Exception as exc:  # a crash is a failure, named

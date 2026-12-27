@@ -851,7 +851,7 @@ def _dash_pin(launcher, home, name: str, source: str, *, exists: bool) -> str:
 
 
 def _app_load_worker(model: str) -> None:
-    """Load through the desktop app: ensure it runs (minimized), then POST its load job.
+    """Load through the desktop app: ensure it runs (tray-only), then POST its load job.
 
     The app owns what it loads (``--die-with-pid``), so its GUI always shows the instance
     and its Unload/Stop buttons work. Phases report through ``/status`` like the engine

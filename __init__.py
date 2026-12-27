@@ -946,8 +946,10 @@ def _start_via_app(home: Path | None, model: str) -> bool:
 
     Order of operations, all through the app's own host API (``strata_app.py``):
 
-    1. App already running? If not, spawn it minimized-no-activate (``SW_SHOWMINNOACTIVE``:
-       nothing raised, focus untouched) and wait for its host to answer.
+    1. App already running? If not, spawn it without activation (``SW_SHOWMINNOACTIVE``:
+       nothing raised, focus untouched) and immediately close its window to the tray
+       (``WM_CLOSE``, when ``tray: true`` in ``shell-prefs.json``), then wait for its host
+       to answer. The app ends up tray-only -- no taskbar window.
     2. A headless server the app did not start would make its load refuse ("already
        running outside this UI"): if the app reports one AND no healthy engine answers,
        clear it with ``strata runtime cleanup`` (owner-verified, ends only what Strata
@@ -1050,8 +1052,8 @@ def _ensure_running(base_url: str, key: str) -> str | None:
     model). In that case the provider row is repointed so the next turn goes straight there.
 
     With ``prefer_app`` (the default) the start goes THROUGH the desktop app first
-    (``_start_via_app``): the app loads the model itself, minimized and tray-resident, so
-    its GUI always shows the instance. The headless ``runtime start`` remains the fallback
+    (``_start_via_app``): the app loads the model itself, parked in the tray so its GUI
+    always shows the instance. The headless ``runtime start`` remains the fallback
     (app missing, host API dead, app refused) and the only path when ``prefer_app`` is off.
     """
     global _LAST_FAILED_START, _START_IN_FLIGHT, _LAST_START_ERROR, _LAST_START_AT

@@ -28,6 +28,8 @@ import os
 import socket
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 #: The engine port the Strata desktop app picks (host/server/native-control.mjs:
@@ -292,10 +294,11 @@ def hidden_popen_kwargs(*, minimized: bool = False) -> dict:
 
     ``minimized=True`` is for the desktop *app*: instead of hiding its (GUI) window
     outright it starts minimized without activation (``SW_SHOWMINNOACTIVE``), so the app
-    comes up in the taskbar without stealing focus or coming to the foreground. With the
-    app's own "minimise to tray" preference (``shell-prefs.json`` ``tray: true``) closing
-    that window then parks Strata in the tray next to the clock, where its GUI -- and its
-    Load/Unload buttons -- stay reachable.
+    comes up in the taskbar without stealing focus or coming to the foreground. That is
+    only a way to open quietly, not tray-only: Windows has no ``SW_HIDE``-to-tray flag and
+    the shell has no CLI switch for it, so ``spawn_desktop_app`` follows the launch with
+    the shell's own close button (``WM_CLOSE``), which hides the window to the tray when
+    its "minimise to tray" preference (``shell-prefs.json`` ``tray: true``) is on.
     """
     if os.name != "nt":
         return {"start_new_session": True}
@@ -467,12 +470,18 @@ def desktop_app_exe(home: Path | None) -> Path | None:
 
 
 def spawn_desktop_app(home: Path | None, log_path: Path | None = None) -> tuple[bool, str]:
-    """Launch the Strata desktop app minimized, without activation.
+    """Launch the Strata desktop app tray-only, without activation.
 
     ``SW_SHOWMINNOACTIVE`` puts the app in the taskbar without raising it, so nothing
-    steals focus or moves the cursor. The app is the launcher of record after this: its
-    own GUI, tray (``tray: true`` keeps it alive when the window closes) and Load/Unload
-    buttons manage the model, and anything it loads is visible to its UI by design.
+    steals focus or moves the cursor, but it is still a taskbar window. The shell has no
+    "start in tray" switch and Windows has no show-window flag for the tray, so as soon
+    as the app's window exists the launcher posts ``WM_CLOSE`` to it -- the same message
+    the window's close button sends. With ``tray: true`` in ``shell-prefs.json`` (read
+    once by the shell at start) the shell answers by hiding the window and staying alive
+    in the tray, its host on 47831 and any model it loads still running. With the
+    preference off the close would quit the app, so nothing is posted then and the app
+    stays minimized. The wait/close runs on a daemon thread so a slow window creation
+    never delays the turn hook or the dashboard worker that called this.
 
     ``CREATE_NO_WINDOW`` is still right here: it shapes the *console* the node host
     inherits, while ``STARTUPINFO``/``SW_SHOWMINNOACTIVE`` shapes the app's own window.
@@ -483,6 +492,7 @@ def spawn_desktop_app(home: Path | None, log_path: Path | None = None) -> tuple[
     if exe is None:
         return False, "strata-desktop.exe not found under %s" % home
     handle = None
+    env = cli_env()
     try:
         if log_path is not None:
             try:
@@ -490,16 +500,19 @@ def spawn_desktop_app(home: Path | None, log_path: Path | None = None) -> tuple[
                 handle = open(log_path, "ab")                 # append: an app restart keeps
             except OSError:                                   # the previous crash's tail
                 handle = None
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [str(exe)],
             stdin=subprocess.DEVNULL,
             stdout=handle if handle is not None else subprocess.DEVNULL,
             stderr=subprocess.STDOUT if handle is not None else subprocess.DEVNULL,
             close_fds=True,
             cwd=str(home),
-            env=cli_env(),
+            env=env,
             **hidden_popen_kwargs(minimized=True),
         )
+        if os.name == "nt" and tray_enabled(env):
+            threading.Thread(target=close_app_window_to_tray, args=(proc.pid,),
+                             name="strata-park-in-tray", daemon=True).start()
         return True, ""
     except Exception as exc:  # health: allow BLE001
         return False, ("%s: %s" % (type(exc).__name__, exc))[:300]
@@ -509,6 +522,129 @@ def spawn_desktop_app(home: Path | None, log_path: Path | None = None) -> tuple[
                 handle.close()
             except Exception:  # health: allow BLE001
                 pass
+
+
+def desktop_data_dir(env: dict | None = None) -> Path:
+    """The desktop app's data folder -- where it reads ``shell-prefs.json`` at start.
+
+    ``STRATA_DESKTOP_DATA_DIR`` overrides it (the shell checks it first); otherwise it is
+    ``%LOCALAPPDATA%\\Strata`` on Windows. The same env the child is given is used, so a
+    redirected profile is seen the way the app will see it.
+    """
+    source = os.environ if env is None else env
+    override = str(source.get("STRATA_DESKTOP_DATA_DIR") or "").strip()
+    if override:
+        return Path(override)
+    local = str(source.get("LOCALAPPDATA") or "").strip()
+    if local:
+        return Path(local) / "Strata"
+    real = _windows_profile()
+    if real is not None:
+        return real / "AppData" / "Local" / "Strata"
+    return Path.home() / "AppData" / "Local" / "Strata"
+
+
+def tray_enabled(env: dict | None = None) -> bool:
+    """True when the app's own "minimise to tray" preference is on (``shell-prefs.json``).
+
+    The shell reads this file once, before any page exists: with ``tray: true`` closing
+    its window hides the app to the tray (process, host and loaded model stay up); with
+    it missing or false, closing quits. Only a tray-enabled app may be sent the close
+    message, otherwise the launch would kill the app it just started.
+    """
+    path = desktop_data_dir(env) / "shell-prefs.json"
+    try:
+        prefs = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(prefs, dict) and prefs.get("tray") is True
+
+
+def app_window_handles(pid: int) -> list[int]:
+    """The visible top-level ``Tauri Window`` handles owned by *pid* (Windows; [] elsewhere).
+
+    The app's other top-level windows (``ai.strata.desktop-*`` webview helpers,
+    ``Tao Thread Event Target``, IME) are not the window a close button belongs to, so
+    only Tauri's own window class is returned.
+    """
+    if os.name != "nt" or not pid:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
+                                                   ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        callback = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        user32.EnumWindows.argtypes = [callback, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        found: list[int] = []
+
+        def visit(hwnd, _lparam):
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid and user32.IsWindowVisible(hwnd):
+                name = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, name, 64)
+                if name.value == "Tauri Window":
+                    found.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(callback(visit), 0)
+        return found
+    except Exception:  # health: allow BLE001
+        return []
+
+
+def close_app_window_to_tray(pid: int, *, wait_s: float = 20.0,
+                             settle_s: float = 0.5) -> bool:
+    """Post ``WM_CLOSE`` to the app's window, exactly what its close button sends.
+
+    Tauri turns that into ``close-requested``, which the shell answers by hiding the
+    window to the tray when ``tray: true`` (measured on 0.2.41 and 0.2.44: the process,
+    its host on 47831 and any loaded model stay up, the taskbar button disappears).
+    ``PostMessageW`` needs no foreground, does not activate anything and moves no cursor,
+    so focus is untouched. Returns True once the window is no longer visible.
+    """
+    if os.name != "nt" or not pid:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        post = user32.PostMessageW
+        post.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        post.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        deadline = time.monotonic() + max(0.1, wait_s)
+        handles: list[int] = []
+        while time.monotonic() < deadline:
+            handles = app_window_handles(pid)
+            if handles:
+                break
+            time.sleep(0.25)
+        if not handles:
+            return False
+        time.sleep(max(0.0, settle_s))
+        for hwnd in handles:
+            if post(hwnd, 0x0010, 0, 0):                 # WM_CLOSE
+                break
+        until = time.monotonic() + 5.0
+        while time.monotonic() < until:
+            if not any(user32.IsWindowVisible(hwnd) for hwnd in handles):
+                return True
+            time.sleep(0.2)
+        return False
+    except Exception:  # health: allow BLE001
+        return False
 
 
 def runtime_stop(home: Path | None, profile: str) -> tuple[bool, object]:
