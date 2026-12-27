@@ -2016,8 +2016,13 @@ def _retire_stale_watcher() -> None:
         set_async_exc.restype = ctypes.c_int
         for thread in stale:
             ident = thread.ident
+            target = getattr(thread, "_target", None)
+            # An earlier load of this module has its own class object; raise the copy
+            # its own `except _WatcherRetired` matches, or the exception goes uncaught
+            # and the gateway logs it as a crash on every plugin reload.
+            retired = getattr(target, "__globals__", {}).get("_WatcherRetired", _WatcherRetired)
             if ident:
-                set_async_exc(ctypes.c_ulong(ident), ctypes.py_object(_WatcherRetired))
+                set_async_exc(ctypes.c_ulong(ident), ctypes.py_object(retired))
         logger.info("strata-lifecycle: retired the previous main-model watcher")
     except Exception:  # health: allow BLE001
         logger.debug("strata-lifecycle: could not retire the previous watcher", exc_info=True)
