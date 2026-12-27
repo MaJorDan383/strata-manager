@@ -503,11 +503,12 @@ def spawn_desktop_app(home: Path | None, log_path: Path | None = None) -> tuple[
     so no Windows show flag can stop the flash. With ``tray: true`` in
     ``shell-prefs.json`` a daemon thread keeps that window off-screen from the instant
     it appears and posts ``WM_CLOSE`` -- the window's own close button -- only once the
-    page has put its version in the caption (the shell's sign that the page is up; the
-    close parks the app to the tray with its host on 47831 and any loaded model still
-    running). With the preference off the close would quit the app, so nothing is posted
-    and the app stays minimized. The thread never delays the turn hook or the dashboard
-    worker that called this.
+    page has put its version in the caption *and* ``/api/native`` reports ``available``
+    (the caption appears seconds before the host settles its startup engine/model
+    checks; the close then parks the app to the tray with its host on 47831 and any
+    loaded model still running). With the preference off the close would quit the app,
+    so nothing is posted and the app stays minimized. The thread never delays the turn
+    hook or the dashboard worker that called this.
 
     ``CREATE_NO_WINDOW`` is still right here: it shapes the *console* the node host
     inherits, while ``STARTUPINFO``/``SW_SHOWMINNOACTIVE`` shapes the app's own window.

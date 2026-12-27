@@ -87,14 +87,22 @@ _APP = None
 
 
 def _module(filename: str):
+    """Load a plugin-root module fresh.
+
+    Do not reuse ``sys.modules[name]``: the gateway keeps the first copy a remount
+    ever imported, so a dashboard-API remount after editing ``strata_launch.py`` or
+    ``strata_app.py`` would keep running the old readiness checks. Callers cache the
+    returned object for their own lifetime (``_LAUNCHER``, ``_APP``, ...).
+    """
     path = _PLUGIN_DIR / filename
     name = "strata_lifecycle_dash_" + filename[:-3]
-    if name in sys.modules:
-        return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, path)
+    # Compile the source directly: SourceFileLoader may reuse a .pyc whose
+    # timestamp and size both match the edited file (one-second granularity).
+    spec = importlib.util.spec_from_loader(name, loader=None, origin=str(path))
     mod = importlib.util.module_from_spec(spec)
+    mod.__file__ = str(path)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), mod.__dict__)
     return mod
 
 

@@ -178,7 +178,18 @@ that arrives while the previous load is still starting is queued (latest selecti
 and when the app already serves a different Strata model the selected one is loaded
 instead of the old endpoint being adopted. A plugin
 reload retires the previous load's watcher thread (Python cannot kill threads, so the new
-load raises `SystemExit` inside it) and starts its own, which runs the code just loaded.
+load raises a private `_WatcherRetired` exception inside it, built from the stale thread's
+own module so the old `except` still matches) and starts its own, which runs the code just
+loaded.
+
+**Reloading plugins does not remount the dashboard chip API.** `reload_gateway_plugins`
+refreshes the agent half, but FastAPI routes already mounted for `/api/plugins/*` stay bound
+to the module loaded when the gateway started. After editing `dashboard/plugin_api.py` (or
+a shared module it imports), either POST the plugin activation endpoint
+(`/api/dashboard/agent-plugins/activate`, authorized by the backend session token) or restart
+the gateway. The dashboard half loads `strata_launch.py` / `strata_app.py` fresh on each
+import, so a remount picks up the current readiness and park rules instead of the copy left
+in `sys.modules`.
 
 ## Why the picker needs the sync
 
@@ -276,7 +287,7 @@ behaviour is unchanged.
 
 ```bash
 cd "$HERMES_HOME/plugins/strata-lifecycle"
-python tests_regress.py          # 270 checks, exit 1 on any failure
+python tests_regress.py          # 272 checks, exit 1 on any failure
 ```
 
 Offline: stubbed config, stubbed HTTP, stubbed process spawning. It never starts, stops or

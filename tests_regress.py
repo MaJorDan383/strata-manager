@@ -1022,7 +1022,30 @@ def test_dashboard() -> None:
             api._PLUGIN_DIR = original_dir
 
 
-# ── app module (strata_app.py) ───────────────────────────────────────────────
+def test_dashboard_shared_module_fresh() -> None:
+    """A remounted dashboard API reloads shared files from disk, not sys.modules."""
+    try:
+        import fastapi  # noqa: F401
+        import pydantic  # noqa: F401
+    except Exception:
+        CHECKS.append("dashboard/shared-module-import")
+        FAILURES.append("dashboard/shared-module-import — fastapi/pydantic unavailable")
+        return
+    api = load("strata_plugin_api_fresh_under_test", "dashboard/plugin_api.py")
+    original_dir = api._PLUGIN_DIR
+    with tempfile.TemporaryDirectory() as tmp:
+        api._PLUGIN_DIR = Path(tmp)
+        try:
+            probe = Path(tmp) / "probe_shared.py"
+            probe.write_text("VALUE = 1\n", encoding="utf-8")
+            eq("dash/shared-module-first", api._module("probe_shared.py").VALUE, 1)
+            probe.write_text("VALUE = 2\n", encoding="utf-8")
+            eq("dash/shared-module-reloaded", api._module("probe_shared.py").VALUE, 2)
+        finally:
+            api._PLUGIN_DIR = original_dir
+
+
+# ── app module (strata_app.py) ────────────────────────────────────────────────
 
 
 def test_app_module() -> None:
@@ -1490,7 +1513,8 @@ def main() -> int:
                test_provision, test_selection, test_adopt_endpoint, test_ensure_running,
                test_app_module, test_app_start_path,
                test_classification, test_turn_hooks, test_load_sync, test_dashboard,
-               test_package, test_tray_parking, test_main_model_watch):
+               test_dashboard_shared_module_fresh, test_package, test_tray_parking,
+               test_main_model_watch):
         try:
             fn()
         except Exception as exc:  # a crash is a failure, named
