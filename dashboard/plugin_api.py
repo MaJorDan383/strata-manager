@@ -685,7 +685,7 @@ def status() -> dict:
         "plugin": _PLUGIN_ID,
         "server_up": bool(up),
         "base_url": base_url,
-        "effective_base_url": (live_root + "/v1") if live_root else base_url,
+        "effective_base_url": (live_root or root) + "/v1",
         "loaded": [model] if (loaded and model) else [],
         "model": model if loaded else "",
         "models": models,

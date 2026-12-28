@@ -983,7 +983,7 @@ def test_dashboard() -> None:
     eq("dash/unload-when-down", api.unload(None)["note"], "backend is not running")
 
     api._health_ok = lambda *a, **k: True
-    api._json = lambda url, key, timeout=0: {"model": "m", "loaded": True}
+    api._json = lambda url, key, timeout=0: {"service": "strata", "model": "m", "loaded": True}
     api._post_json = lambda *a, **k: (409, {"error": {"message": "busy"}})
     out = api.unload(None)
     eq("dash/unload-busy-not-ok", out["ok"], False)
