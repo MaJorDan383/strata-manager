@@ -1048,6 +1048,32 @@ def test_dashboard_shared_module_fresh() -> None:
 # ── app module (strata_app.py) ────────────────────────────────────────────────
 
 
+def test_dashboard_app_worker_releases_flag() -> None:
+    """A completed app load must clear _WORKER_IN_FLIGHT, or every later click is 'already'."""
+    try:
+        import fastapi  # noqa: F401
+        import pydantic  # noqa: F401
+    except Exception:
+        CHECKS.append("dashboard/app-worker-flag")
+        FAILURES.append("dashboard/app-worker-flag — fastapi/pydantic unavailable")
+        return
+    api = load("strata_plugin_api_flag_under_test", "dashboard/plugin_api.py")
+
+    class FakeApp:
+        app_state = staticmethod(lambda root, timeout=1.5: {"jobs": []})
+        load_model = staticmethod(lambda root, model: (202, {"ok": True}))
+        wait_ready = staticmethod(
+            lambda root, timeout, poll_s=2.0, model="", ignore_jobs=None:
+            {"model": "m", "apiModelId": "m"})
+
+    api._app_state = lambda fresh=False: ("http://127.0.0.1:47831", {})
+    api._app_mod = lambda: FakeApp
+    api._WORKER_IN_FLIGHT = True
+    api._app_load_worker("m")
+    eq("dash/app-worker-flag-released", api._WORKER_IN_FLIGHT, False)
+    eq("dash/app-worker-done", api._BUSY["phase"], "done")
+
+
 def test_app_module() -> None:
     app = load("strata_app_under_test", "strata_app.py")
     state = {
@@ -1113,6 +1139,12 @@ def test_app_start_path() -> None:
         return f"http://127.0.0.1:{port}" if app_state["host"] else None
 
     def app_state_of(_root, timeout=0):
+        if app_state.get("ready_after_poll"):
+            app_state["ready_after_poll"] -= 1
+            if not app_state["ready_after_poll"]:
+                for inst in app_state["instances"]:
+                    if str(inst.get("status")) == "loading":
+                        inst.update(status="ready", phase="idle")
         return {"external": list(app_state["external"]),
                 "instances": list(app_state["instances"]),
                 "installed": {"models": [{"model": m, "ready": True}
@@ -1129,6 +1161,7 @@ def test_app_start_path() -> None:
             app_state["instances"].append({"id": "new-1", "status": "loading",
                                            "model": model, "apiModelId": model,
                                            "port": 18500})
+            app_state["ready_after_poll"] = 2
         return code, payload
 
     def fake_spawn_app(home, log_path=None):
@@ -1513,7 +1546,8 @@ def main() -> int:
                test_provision, test_selection, test_adopt_endpoint, test_ensure_running,
                test_app_module, test_app_start_path,
                test_classification, test_turn_hooks, test_load_sync, test_dashboard,
-               test_dashboard_shared_module_fresh, test_package, test_tray_parking,
+               test_dashboard_shared_module_fresh, test_dashboard_app_worker_releases_flag,
+               test_package, test_tray_parking,
                test_main_model_watch):
         try:
             fn()

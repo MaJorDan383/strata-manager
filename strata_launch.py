@@ -361,6 +361,14 @@ def app_native_ready(port: int = 47831, timeout: float = 1.0) -> bool:
         return False
 
 
+def app_host_ready_port(timeout: float = 0.3) -> int:
+    """The app host's ready port (47831, or the next free one the shell fell back to)."""
+    for port in range(DEFAULT_HOST_PORT, DEFAULT_HOST_PORT + 10):
+        if port_open("127.0.0.1", port, 0.05) and app_native_ready(port, timeout):
+            return port
+    return 0
+
+
 def _last_json_line(text: str) -> object | None:
     """The CLI prints exactly one JSON object per ``--output json`` call, on its own line."""
     for line in reversed((text or "").splitlines()):
@@ -388,13 +396,17 @@ def run_cli_json(home: Path | None, args: list[str], timeout: float = 30.0) -> t
     try:
         proc = subprocess.run(
             argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, env=cli_env(), **hidden_popen_kwargs(),
+            timeout=timeout, env=cli_env(), stdin=subprocess.DEVNULL,
+            **hidden_popen_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return False, "strata %s timed out after %.0fs" % (" ".join(args), timeout)
     except Exception as exc:  # health: allow BLE001
         return False, "%s: %s" % (type(exc).__name__, exc)
-    payload = _last_json_line(proc.stdout) or _last_json_line(proc.stderr)
+    # Keep stdout and stderr apart: stderr often carries a warning line whose tail looks
+    # like JSON and would mask the real payload printed on stdout.
+    out_payload = _last_json_line(proc.stdout)
+    payload = out_payload if out_payload is not None else _last_json_line(proc.stderr)
     if proc.returncode != 0:
         detail = ""
         if isinstance(payload, dict):
@@ -428,6 +440,8 @@ def spawn_runtime_start(home: Path | None, profile: str, wait_s: float = 300.0,
     """
     argv = cli_argv(home, "runtime", "start", "--profile", profile,
                     "--wait", str(int(wait_s)), "--output", "json")
+    if home is None:
+        return False, "Strata install not found"
     if argv is None:
         return False, "Strata install or interpreter not found under %s" % home
     handle = None
@@ -610,7 +624,7 @@ def app_window_handles(pid: int, *, include_hidden: bool = False) -> list[int]:
         user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
                                                    ctypes.POINTER(wintypes.DWORD)]
         user32.GetWindowThreadProcessId.restype = wintypes.DWORD
-        callback = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+        callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         user32.EnumWindows.argtypes = [callback, wintypes.LPARAM]
         user32.EnumWindows.restype = wintypes.BOOL
         found: list[int] = []
@@ -747,7 +761,7 @@ def close_app_window_to_tray(pid: int, *, wait_s: float = 45.0) -> bool:
         def webview_rendered(hwnd: int) -> bool:
             """True once Chromium has a render surface in the window, i.e. the page is up."""
             seen = [False]
-            visitor = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+            visitor = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
             user32.EnumChildWindows.argtypes = [wintypes.HWND, visitor, wintypes.LPARAM]
             user32.EnumChildWindows.restype = wintypes.BOOL
 
@@ -841,15 +855,13 @@ def close_app_window_to_tray(pid: int, *, wait_s: float = 45.0) -> bool:
             if hwnd and user32.IsWindowVisible(hwnd):
                 move_off_screen(hwnd)
             if (hwnd and page_caption_ready(app_window_title(hwnd))
-                    and webview_rendered(hwnd) and port_open("127.0.0.1", 47831)
-                    and app_native_ready(47831)):
+                    and webview_rendered(hwnd) and app_host_ready_port()):
                 break
             # Wakes at once for the hook event, else after 5 ms as the poll backstop.
             user32.MsgWaitForMultipleObjects(0, None, False, 5, 0x04FF)
         if not hwnd or not page_caption_ready(app_window_title(hwnd)):
             return False
-        if (not webview_rendered(hwnd) or not port_open("127.0.0.1", 47831)
-                or not app_native_ready(47831)):
+        if not webview_rendered(hwnd) or not app_host_ready_port():
             return False
         if not post(hwnd, 0x0010, 0, 0):             # WM_CLOSE
             return False

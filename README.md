@@ -287,7 +287,7 @@ behaviour is unchanged.
 
 ```bash
 cd "$HERMES_HOME/plugins/strata-lifecycle"
-python tests_regress.py          # 282 checks, exit 1 on any failure
+python tests_regress.py          # 284 checks, exit 1 on any failure
 ```
 
 Offline: stubbed config, stubbed HTTP, stubbed process spawning. It never starts, stops or

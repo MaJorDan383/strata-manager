@@ -106,6 +106,7 @@ APP_READY_WAIT_S = 240.0
 APP_HOST_WAIT_S = 45.0
 
 _STATE_LOCK = threading.Lock()
+_RUNTIME_LOCK = threading.Lock()
 _LAST_FAILED_START = 0.0
 
 
@@ -230,7 +231,7 @@ def _catalog_mod():
 def _atomic_write_json(path: Path, data: dict) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         tmp.replace(path)
     except Exception:  # health: allow BLE001
@@ -258,16 +259,17 @@ def _publish_runtime(**fields) -> None:
     """Merge diagnostics into ``_runtime.json`` for the chip. Never raises."""
     try:
         path = _PLUGIN_DIR / _RUNTIME_NAME
-        current: dict = {}
-        try:
-            existing = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(existing, dict):
-                current = existing
-        except Exception:  # health: allow BLE001
-            current = {}
-        current.update(fields)
-        current["updated_at"] = time.time()
-        _atomic_write_json(path, current)
+        with _RUNTIME_LOCK:
+            current: dict = {}
+            try:
+                existing = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(existing, dict):
+                    current = existing
+            except Exception:  # health: allow BLE001
+                current = {}
+            current.update(fields)
+            current["updated_at"] = time.time()
+            _atomic_write_json(path, current)
     except Exception:  # health: allow BLE001
         logger.debug("strata-lifecycle: runtime publish failed", exc_info=True)
 
@@ -340,7 +342,7 @@ def _read_settings() -> dict:
         if isinstance(prov, dict):
             out["base_url"] = str(prov.get("base_url") or out["base_url"])
             out["key_env"] = str(prov.get("key_env") or out["key_env"])
-            out["model"] = str(prov.get("model") or "")
+            out["model"] = str(prov.get("model") or out.get("model") or "")
     except Exception:  # health: allow BLE001 -- settings must never break a hook
         logger.debug("strata-lifecycle: settings read failed; using defaults", exc_info=True)
     return out
@@ -425,9 +427,9 @@ def _host_port(base_url: str, *, want_root: bool = False):
         return ("127.0.0.1", DEFAULT_PORT, "http://127.0.0.1:%d" % DEFAULT_PORT) \
             if want_root else ("127.0.0.1", DEFAULT_PORT)
 
+    default_port = {"http": 80, "https": 443}.get(scheme, DEFAULT_PORT)
     if not want_root:
         return host, explicit or DEFAULT_PORT
-    default_port = {"http": 80, "https": 443}.get(scheme, DEFAULT_PORT)
     port = explicit or default_port
     host_for_url = f"[{host}]" if ":" in host else host
     netloc = f"{host_for_url}:{explicit}" if explicit else host_for_url
@@ -566,7 +568,8 @@ def _endpoint_candidates(base_url: str) -> list[str]:
     return out
 
 
-def _first_healthy(base_url: str, key: str, timeout: float = HEALTH_TIMEOUT_S) -> str | None:
+def _first_healthy(base_url: str, key: str, timeout: float = HEALTH_TIMEOUT_S,
+                   *, model: str = "", require_ready: bool = False) -> str | None:
     """The answering root among the candidates, as a ``.../v1`` base URL, or ``None``.
 
     Socket first so a closed port costs microseconds; only an open port pays the HTTP probe.
@@ -575,6 +578,10 @@ def _first_healthy(base_url: str, key: str, timeout: float = HEALTH_TIMEOUT_S) -
     reports ``loaded: true``: the app's idle endpoint must not hide the serving instance
     from the chip or the unload path. Falls back to the first healthy root when none has a
     model loaded yet, so cold-start polling keeps working.
+
+    ``require_ready`` only accepts a truly resident model (used by the start waits);
+    ``model`` filters candidates to the selected id, so an old model being swapped out
+    is not mistaken for the newly selected one.
 
     The app host (``47831``) is special: its ``/health`` is the SPA shell (HTML), not
     Strata's JSON probe, so its health comes from its own ``/api/native`` surface via
@@ -596,22 +603,30 @@ def _first_healthy(base_url: str, key: str, timeout: float = HEALTH_TIMEOUT_S) -
             if app_mod.find_host(APP_HOST_PORT) is None:
                 continue
             state = app_mod.app_state(root, timeout)
-            loaded = app_mod.ready_instance(state) is not None or \
-                app_mod.resident_instance(state) is not None
-            if not loaded:
+            ready_inst = app_mod.ready_instance(state)
+            inst = ready_inst if ready_inst is not None else app_mod.resident_instance(state)
+            if inst is None or (require_ready and ready_inst is None):
+                continue
+            if model and not _instance_model_matches(inst, model):
                 continue
             candidate = root.rstrip("/") + "/v1"
             if first_healthy is None:
                 first_healthy = candidate
-            return candidate
-        health = _health(root, key, timeout)
+            if ready_inst is not None:
+                return candidate
+            continue
+        health = _health(root, "", timeout)
         if health is None:
             continue
+        if model:
+            served = str(health.get("model") or "").strip()
+            if served and served.lower() != model.strip().lower():
+                continue
         candidate = root.rstrip("/") + "/v1"
-        if first_healthy is None:
-            first_healthy = candidate
         if health.get("loaded"):
             return candidate
+        if not require_ready and first_healthy is None:
+            first_healthy = candidate
     return first_healthy
 
 
@@ -628,8 +643,8 @@ def _app_host_idle(base_url: str, key: str, timeout: float = 1.5) -> str | None:
     if root is None:
         return None
     state = _app().app_state(root, timeout)
-    if not state.get("instances"):        # app host up, nothing at all: engine stopped
-        return root
+    if isinstance(state, dict) and "instances" in state and not state.get("instances"):
+        return root                     # app host up, valid empty state: engine stopped
     if app_ready_or_loading(state):
         return None
     return root
@@ -697,7 +712,7 @@ def _discover_endpoint(base_url: str, key: str) -> tuple[str, dict] | None:
         return _api_root(found), {"service": "strata", "model": str(inst.get("model") or ""),
                                   "loaded": str(inst.get("phase") or "").lower() != "unloaded",
                                   "max_context": int(inst.get("context") or 0)}
-    health = _health(found, key)
+    health = _health(found, "")
     return (_api_root(found), health) if health is not None else None
 
 
@@ -911,11 +926,12 @@ def _discover_profile(home: Path | None = None) -> str:
     return profile
 
 
-def _wait_health(base_url: str, key: str, deadline_s: float) -> str | None:
-    """Poll the candidates until one answers ``/health`` or the window closes."""
+def _wait_health(base_url: str, key: str, deadline_s: float,
+                 *, model: str = "") -> str | None:
+    """Poll the candidates until one has a ready model or the window closes."""
     deadline = time.monotonic() + deadline_s
     while True:
-        found = _first_healthy(base_url, key)
+        found = _first_healthy(base_url, key, model=model, require_ready=True)
         if found:
             return found
         if time.monotonic() >= deadline:
@@ -973,8 +989,11 @@ def _instance_model_matches(inst: object, model: str) -> bool:
     want = (model or "").strip().lower()
     if not want:
         return True
-    served = _instance_model_id(inst).lower()
-    return not served or served == want
+    if not isinstance(inst, dict):
+        return True
+    ids = {str(inst.get(k) or "").strip().lower()
+           for k in ("apiModelId", "model") if str(inst.get(k) or "").strip()}
+    return not ids or want in ids
 
 
 def _start_via_app(home: Path | None, model: str) -> bool:
@@ -1114,20 +1133,35 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
         idle_app_root = _app_host_idle(base_url, key)
 
     found = _first_healthy(base_url, key)
-    # The selected main model can differ from the one the app already serves (another
-    # Strata model picked in Hermes): a healthy endpoint is then not enough -- ask the
-    # app to load the selected model instead of adopting the old one.
-    stale_app_model = ""
-    if found and model and _host_port(found)[1] == APP_HOST_PORT:
-        state = _app().app_state(_api_root(found), timeout=1.5)
-        inst = _app().ready_instance(state) or _app().resident_instance(state)
-        served = _instance_model_id(inst)
-        if not _instance_model_matches(inst, model):
-            stale_app_model = served
-            logger.info("strata-lifecycle: the app serves %s, not the selected %s; "
-                        "asking it to load %s", served, model, model)
+    # The selected main model can differ from the one the server already serves
+    # (another Strata model picked in Hermes): a healthy endpoint is then not enough --
+    # ask the app to load the selected model instead of adopting the old one. Check the
+    # engine path too: with the default provider base_url on 18500 the old engine wins
+    # the candidate scan before the app host is even considered.
+    stale_model = ""
+    if found and model:
+        _found_host, found_port = _host_port(found)
+        if found_port == APP_HOST_PORT:
+            state = _app().app_state(_api_root(found), timeout=1.5)
+            inst = _app().ready_instance(state) or _app().resident_instance(state)
+            served = _instance_model_id(inst)
+            if not _instance_model_matches(inst, model):
+                stale_model = served
+                logger.info("strata-lifecycle: the app serves %s, not the selected %s; "
+                            "asking it to load %s", served, model, model)
+        else:
+            health = _health(_api_root(found), "", timeout=1.0) or {}
+            served = str(health.get("model") or "").strip()
+            if (health.get("loaded") and served
+                    and served.lower() != model.strip().lower()):
+                stale_model = served
+                logger.info("strata-lifecycle: the engine serves %s, not the selected %s; "
+                            "asking the app to load %s", served, model, model)
 
-    if found and idle_app_root is None and not stale_app_model:
+    if found and idle_app_root is None and not stale_model:
+        with _STATE_LOCK:
+            _LAST_FAILED_START = 0.0
+            _LAST_APP_FAIL_AT = 0.0
         _BOUND_UNHEALTHY_UNTIL = 0.0
         # A server that answers now supersedes any earlier failed start: without
         # this the chip's diagnostics kept showing the old error (and
@@ -1142,14 +1176,17 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     # App host up but its engine was idle-stopped: the port is open and /health is the
     # SPA shell, so the generic "bound but unhealthy" backoff below would wrongly block
     # the reload. Detect this specific state and load through the app instead.
-    if idle_app_root is None and not stale_app_model and launcher.port_open(host, port):
+    if idle_app_root is None and not stale_model and launcher.port_open(host, port):
         now = time.monotonic()
         if now < _BOUND_UNHEALTHY_UNTIL:
             logger.debug("strata-lifecycle: %s:%s was recently unhealthy; not waiting again",
                          host, port)
             return None
-        found = _wait_health(base_url, key, HEALTH_DEADLINE_S)
+        found = _wait_health(base_url, key, HEALTH_DEADLINE_S, model=model)
         if found:
+            with _STATE_LOCK:
+                _LAST_FAILED_START = 0.0
+                _LAST_APP_FAIL_AT = 0.0
             _BOUND_UNHEALTHY_UNTIL = 0.0
             _LAST_START_ERROR = ""
             _publish_runtime(server_up=True, last_start_error="")
@@ -1170,10 +1207,9 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     # still runs this turn, so a broken app never blocks the model.
     if idle_app_root is not None or _settings().get("prefer_app") is not False:
         with _STATE_LOCK:
-            start_app = idle_app_root is not None or (
-                not _START_IN_FLIGHT
-                and (not _LAST_APP_FAIL_AT
-                     or (time.monotonic() - _LAST_APP_FAIL_AT) >= START_BACKOFF_S))
+            start_app = (not _START_IN_FLIGHT
+                         and (not _LAST_APP_FAIL_AT
+                              or (time.monotonic() - _LAST_APP_FAIL_AT) >= START_BACKOFF_S))
             if start_app:
                 _START_IN_FLIGHT = True
         if start_app:
@@ -1181,10 +1217,11 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
                 model = str(model or "").strip() or str(_settings().get("model") or "") or \
                     _default_model_for_start(base_url, key)
                 if _start_via_app(home, model):
-                    found = _wait_health(base_url, key, APP_LOAD_WAIT_S)
+                    found = _wait_health(base_url, key, APP_LOAD_WAIT_S, model=model)
                     if found:
                         with _STATE_LOCK:
                             _LAST_FAILED_START = 0.0
+                            _LAST_APP_FAIL_AT = 0.0
                         _LAST_START_ERROR = ""
                         _publish_runtime(server_up=True, last_start_error="")
                         logger.info("strata-lifecycle: Strata (app) is up on %s", found)
@@ -1232,10 +1269,11 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
             with _STATE_LOCK:
                 _START_IN_FLIGHT = False
 
-    found = _wait_health(base_url, key, HEALTH_DEADLINE_S)
+    found = _wait_health(base_url, key, HEALTH_DEADLINE_S, model=model)
     if found:
         with _STATE_LOCK:
             _LAST_FAILED_START = 0.0
+            _LAST_APP_FAIL_AT = 0.0
         _LAST_START_ERROR = ""
         _publish_runtime(server_up=True, last_start_error="")
         logger.info("strata-lifecycle: Strata is up on %s", found)
@@ -1345,6 +1383,7 @@ def _sync_models(base_url: str, key: str, provider: str,
             ctx_changed = True
 
         same = (set(declared) == set(ordered) and prov.get("models_discovered") is True
+                and prov.get("discover_models") is False
                 and not new_default and not ctx_changed)
         if same:
             _publish_runtime(catalog_count=len(ordered), last_sync_at=time.time(),
@@ -1754,7 +1793,7 @@ def on_pre_api_request(**kwargs) -> None:
 
         effective = base_url
         if settings.get("autostart") is not False:
-            found = _ensure_running(base_url, key)
+            found = _ensure_running(base_url, key, model=str(kwargs.get("model") or ""))
             if not found:
                 return  # the turn will fail; the classification hook explains it
             effective = found
@@ -1938,31 +1977,49 @@ def _main_watch_state() -> dict:
     """Current config signature + selection: the baseline the next change is compared to."""
     try:
         settings = _settings()
-        key = _selection_key(*_main_model_selection(), settings)
+        selection = _main_model_selection()
+        sig = _config_sig()
+        if sig != _config_sig():          # config changed mid-read: don't baseline it
+            sig = ""
+        key = _selection_key(*selection, settings)
     except Exception:  # health: allow BLE001
+        try:
+            sig = _config_sig()
+        except Exception:  # health: allow BLE001
+            sig = ""
         key = None
-    return {"sig": _config_sig(), "key": key}
+    return {"sig": sig, "key": key}
 
 
 def _main_model_watch_tick(state: dict) -> str:
     """One watch step: the model id it started loading, or "" when nothing changed."""
     sig = _config_sig()
+    if not sig:
+        return ""
+    settings = _settings()
+    selection = _main_model_selection()
+    if sig != _config_sig():        # settings/selection moved under us; retry next tick
+        return ""
+    key = _selection_key(*selection, settings)
+    if not state.get("sig"):
+        # Baseline only: never start a load from a state that failed to initialise.
+        state["sig"], state["key"] = sig, key
+        return ""
     if sig == state.get("sig"):
         return ""
-    state["sig"] = sig
-    settings = _settings()
-    key = _selection_key(*_main_model_selection(), settings)
-    if key == state.get("key"):
-        state["key"] = key
-        return ""
-    state["key"] = key
     if key is None or settings.get("autostart") is False:
+        state["sig"], state["key"] = sig, key
+        return ""
+    if key == state.get("key"):
+        state["sig"] = sig
         return ""
     try:
         _spawn_preload(key[1])
     except Exception:  # health: allow BLE001
         logger.debug("strata-lifecycle: could not start the preload thread", exc_info=True)
-        return ""
+        return ""                    # keep old state: retry on the next tick
+    # Only advance after the spawn succeeded, so a failed preload is retried.
+    state["sig"], state["key"] = sig, key
     return key[1]
 
 
@@ -2027,7 +2084,13 @@ def _retire_stale_watcher() -> None:
     except Exception:  # health: allow BLE001
         logger.debug("strata-lifecycle: could not retire the previous watcher", exc_info=True)
     for thread in stale:
-        thread.join(timeout=_MAIN_WATCH_INTERVAL_S + 1.0)
+        thread.join(timeout=5.0)
+        if thread.is_alive():
+            # An async exception cannot interrupt a blocking socket/HTTP call; the
+            # stale watcher will still exit on its next bytecode. Do not let it block
+            # installing the watcher for the newly loaded module.
+            logger.warning("strata-lifecycle: previous main-model watcher is still "
+                           "finishing a call; starting the new watcher alongside it")
 
 
 def _start_main_model_watch(role: str) -> bool:
@@ -2040,7 +2103,9 @@ def _start_main_model_watch(role: str) -> bool:
     if role not in ("gateway", "serve"):
         return False
     _retire_stale_watcher()
-    if any(t.name == _MAIN_WATCH_NAME and t.is_alive() for t in threading.enumerate()):
+    if any(t.name == _MAIN_WATCH_NAME and t.is_alive()
+           and getattr(t, "_target", None) is _watch_main_model_selection
+           for t in threading.enumerate()):
         return False
     logger.info("strata-lifecycle: watching the main-model selection (%s)", role)
     threading.Thread(target=_watch_main_model_selection, name=_MAIN_WATCH_NAME,

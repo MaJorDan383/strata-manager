@@ -193,18 +193,38 @@ def set_auto_load(root: str, enabled: bool = True,
                  {"enabled": bool(enabled)}, timeout)
 
 
-def wait_ready(root: str, deadline_s: float, poll_s: float = 2.0) -> dict | None:
+def wait_ready(root: str, deadline_s: float, poll_s: float = 2.0, *,
+               model: str = "", ignore_jobs: set[str] | None = None) -> dict | None:
     """Poll ``/api/native`` until an instance is ready (or the deadline passes).
 
-    Returns the ready instance, or None. A load that failed leaves ``instances`` empty
-    with an error job; the caller reads that from ``app_state()["jobs"]`` itself.
+    Returns the ready instance, or None. With ``model`` set, only an instance actually
+    serving that model counts (so an old resident model is not mistaken for the load in
+    progress). A job that fails or is cancelled after ``ignore_jobs`` stops the wait
+    immediately instead of spinning for the full deadline.
     """
     deadline = time.monotonic() + max(1.0, deadline_s)
+    want = (model or "").strip().lower()
+    ignore = ignore_jobs or set()
     while True:
         state = app_state(root, _PROBE_TIMEOUT)
         inst = ready_instance(state)
         if inst is not None:
-            return inst
+            if not want:
+                return inst
+            ids = {str(inst.get(k) or "").strip().lower()
+                   for k in ("apiModelId", "model") if str(inst.get(k) or "").strip()}
+            if not ids or want in ids:
+                return inst
+        if isinstance(state, dict):
+            for job in state.get("jobs") or []:
+                if not isinstance(job, dict):
+                    continue
+                status = str(job.get("status") or job.get("state") or "").lower()
+                if status not in ("error", "failed", "cancelled", "canceled"):
+                    continue
+                key = json.dumps(job, sort_keys=True, default=str)
+                if key not in ignore:
+                    return None        # a fresh failure: let the caller read the reason
         if time.monotonic() >= deadline:
             return None
         time.sleep(poll_s)

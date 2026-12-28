@@ -67,6 +67,7 @@ _OVERRIDE_NAME = "_settings_override.json"
 _RUNTIME_NAME = "_runtime.json"
 
 _BUSY_LOCK = threading.Lock()
+_SETTINGS_WRITE_LOCK = threading.Lock()
 _BUSY: dict[str, Any] = {"loading": False, "phase": "", "target": "", "error": "",
                          "since": 0.0, "warning": ""}
 _WORKER_IN_FLIGHT = False
@@ -164,7 +165,7 @@ def _read_json_file(path: Path) -> dict:
 
 def _write_json_atomic(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp.replace(path)
 
@@ -208,7 +209,8 @@ def _settings() -> dict:
         return dict(_SETTINGS_CACHE)
     out = {"provider": "strata", "base_url": _DEFAULT_BASE_URL, "key_env": _DEFAULT_KEY_ENV,
            "autostart": True, "sync_models": True, "unload_on_switch": True,
-           "prefer_app": True, "profile": "", "strata_home": ""}
+           "prefer_app": True, "profile": "", "provision_profile": "hermes",
+           "strata_home": ""}
     cfg = _load_config()
     entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
     user = entry.get("settings") if isinstance(entry, dict) else None
@@ -216,7 +218,7 @@ def _settings() -> dict:
         for key in out:
             if key in user and user[key] is not None:
                 out[key] = user[key]
-    for flag in ("autostart", "sync_models", "unload_on_switch"):
+    for flag in ("autostart", "sync_models", "unload_on_switch", "prefer_app"):
         out[flag] = _as_bool(out[flag], True)
     prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
     if isinstance(prov, dict):
@@ -245,6 +247,23 @@ def _api_key(key_env: str) -> str:
     return ""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: a redirect would replay ``Authorization`` at its target."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_URL_OPENER = urllib.request.build_opener(_NoRedirect())
+
+
+def _url_port(parsed: urllib.parse.ParseResult, default: int = 0) -> int:
+    try:
+        return parsed.port or default
+    except ValueError:
+        return default
+
+
 def _api_root(base_url: str) -> str:
     raw = (base_url or "").strip()
     if raw and "//" not in raw:
@@ -256,10 +275,13 @@ def _api_root(base_url: str) -> str:
             break
     parsed = urllib.parse.urlparse(url)
     scheme = (parsed.scheme or "http").lower()
+    if scheme not in ("http", "https"):
+        scheme = "http"
     host = parsed.hostname or "127.0.0.1"
     path = (parsed.path or "").rstrip("/")
     host_for_url = f"[{host}]" if ":" in host else host
-    netloc = f"{host_for_url}:{parsed.port}" if parsed.port else host_for_url
+    port = _url_port(parsed, 0)
+    netloc = f"{host_for_url}:{port}" if port else host_for_url
     return f"{scheme}://{netloc}{path}"
 
 
@@ -268,7 +290,7 @@ def _get(url: str, key: str, timeout: float = _PROBE_TIMEOUT) -> tuple[int, byte
     if key:
         req.add_header("Authorization", f"Bearer {key}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _URL_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         try:
@@ -298,7 +320,7 @@ def _post_json(url: str, key: str, payload: dict | None, timeout: float) -> tupl
     if key:
         req.add_header("Authorization", f"Bearer {key}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _URL_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read()
             try:
                 return resp.status, json.loads(raw.decode("utf-8", errors="replace"))
@@ -336,7 +358,14 @@ def _candidate_roots(configured_root: str) -> list[str]:
     parsed = urllib.parse.urlparse(configured_root)
     host = parsed.hostname or "127.0.0.1"
     scheme = parsed.scheme or "http"
+    if scheme not in ("http", "https"):
+        scheme = "http"
     out = [configured_root.rstrip("/")]
+    host_l = host.lower()
+    loopback = host_l in ("localhost", "::1") or host_l.startswith("127.")
+    if not loopback:
+        # A remote provider URL is the ONLY root we may query (and attach its key to).
+        return out
     for port in (_APP_HOST_PORT,) + tuple(_launcher().PORT_CANDIDATES):
         cand = f"{scheme}://{host}:{port}"
         if cand not in out:
@@ -362,19 +391,35 @@ def _live_root(configured_root: str, key: str) -> str | None:
     first_healthy: str | None = None
     for cand in _candidate_roots(configured_root):
         parsed = urllib.parse.urlparse(cand)
-        port = parsed.port or 18500
-        if not launcher.port_open(parsed.hostname or "127.0.0.1", port, 0.12):
+        host = parsed.hostname or "127.0.0.1"
+        try:
+            explicit_port = parsed.port or 0
+        except ValueError:
+            explicit_port = 0
+        if explicit_port:
+            port = explicit_port
+        elif (parsed.scheme or "http").lower() == "https":
+            port = 443
+        else:
+            host_l = host.lower()
+            local = host_l in ("localhost", "::1") or host_l.startswith("127.")
+            port = 18500 if local else 80
+        if not launcher.port_open(host, port, 0.12):
             continue
         if port == _APP_HOST_PORT:
             if app_mod.find_host(_APP_HOST_PORT) is None:
                 continue
             state = app_mod.app_state(cand, _HEALTH_TIMEOUT)
-            loaded = app_mod.ready_instance(state) is not None or \
-                app_mod.resident_instance(state) is not None
-            if not loaded:
-                continue
-            return cand.rstrip("/")
-        health = _health(cand, key, _HEALTH_TIMEOUT)
+            root = cand.rstrip("/")
+            if first_healthy is None:
+                first_healthy = root
+            if app_mod.ready_instance(state) is not None:
+                return root
+            if app_mod.resident_instance(state) is not None:
+                return root
+            continue                 # idle app host: keep looking for a loaded engine
+        # No key for the health probe: verify the service before attaching the key.
+        health = _health(cand, "", _HEALTH_TIMEOUT)
         if health is None:
             continue
         root = cand.rstrip("/")
@@ -473,6 +518,17 @@ def _desktop_app_pid(fresh: bool = False) -> int:
     return pid
 
 
+def _instance_model_id(inst: object) -> str:
+    """The API id an app instance serves: ``apiModelId`` when present, else ``model``."""
+    if not isinstance(inst, dict):
+        return ""
+    for key in ("apiModelId", "model"):
+        value = str(inst.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
 def _served_state(root: str, key: str) -> tuple[bool, str, int, dict]:
     """``(loaded, model, context, status)`` from ``/v1/status``; empty on failure.
 
@@ -487,20 +543,22 @@ def _served_state(root: str, key: str) -> tuple[bool, str, int, dict]:
     key Hermes uses is accepted, since the gateway only proxies to it when a
     ready instance exists.
     """
-    if urllib.parse.urlparse(root).port == _APP_HOST_PORT:
+    parsed_root = urllib.parse.urlparse(root)
+    if _url_port(parsed_root, 0) == _APP_HOST_PORT:
         app = _app_mod()
         root_only = root.rstrip("/")
         state = app.app_state(root_only, _PROBE_TIMEOUT)
+        loaded = app.ready_instance(state) is not None
         inst = app.ready_instance(state) or app.resident_instance(state)
         if inst is None:
             return False, "", 0, {}
         ctx = inst.get("context")
         if not isinstance(ctx, int) or isinstance(ctx, bool) or ctx <= 0:
             ctx = 0
-        return True, str(inst.get("model") or ""), ctx, {"app_instance": inst}
+        return loaded, _instance_model_id(inst), ctx, {"app_instance": inst}
     state = _json(f"{root}/v1/status", key, _STATE_TIMEOUT)
     if not isinstance(state, dict):
-        health = _json(f"{root}/health", key, _PROBE_TIMEOUT)
+        health = _health(root, "", _HEALTH_TIMEOUT)
         if isinstance(health, dict) and health.get("service") == "strata":
             ctx = health.get("max_context")
             return bool(health.get("loaded")), str(health.get("model") or ""), \
@@ -556,6 +614,7 @@ def _installed_ids(settings: dict) -> list[str]:
     launcher = _launcher()
     home = launcher.find_home(str(settings.get("strata_home") or ""))
     if home is None:
+        _INSTALLED_AT = now
         return _INSTALLED_CACHE
     ok, payload = launcher.run_cli_json(home, ["models", "list", "--output", "json"], timeout=30.0)
     if ok and isinstance(payload, dict):
@@ -564,7 +623,9 @@ def _installed_ids(settings: dict) -> list[str]:
             if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
                 ids.append(entry["id"].strip())
         _INSTALLED_CACHE = ids
-        _INSTALLED_AT = now
+    # Cache failures too (empty result): otherwise every 3 s chip poll pays a ~1.5 s CLI
+    # start while the installed model list is unreadable.
+    _INSTALLED_AT = now
     return _INSTALLED_CACHE
 
 
@@ -662,7 +723,8 @@ def status() -> dict:
     configured_model = str(prov.get("model") or "")
     declared = _declared_model_ids(prov)
     default_model = configured_model or (declared[0] if declared else "")
-    default_stale = bool(up and default_model and model and default_model != model)
+    default_stale = bool(up and loaded and default_model and model
+                         and default_model != model)
     models = _catalogue(model if loaded else "", default_model, _installed_ids(settings))
     runtime = _read_json_file(_PLUGIN_DIR / _RUNTIME_NAME)
     diagnostics = {
@@ -675,7 +737,7 @@ def status() -> dict:
         "served_context": runtime.get("served_context"),
         "profile": runtime.get("profile") or settings.get("profile") or "",
         "provisioned_profile": runtime.get("provisioned_profile") or "",
-        "detected_base_url": (live_root + "/v1") if live_root and live_root != root else (
+        "detected_base_url": (live_root + "/v1") if live_root else str(
             runtime.get("detected_base_url") or ""),
         "agent_updated_at": runtime.get("updated_at") or 0,
     }
@@ -697,7 +759,7 @@ def status() -> dict:
         "app_owned": bool(app_pid),
         "can_unload": bool(up and loaded),
         "unload_on_switch": bool(settings["unload_on_switch"]),
-        "prefer_app": settings.get("prefer_app") is not False,
+        "prefer_app": _as_bool(settings.get("prefer_app"), True),
         "default_model": default_model,
         "configured_model": configured_model,
         "default_stale": default_stale,
@@ -743,12 +805,18 @@ def unload(body: _UnloadBody | None = None) -> Any:
     # instance (a headless server is serving).
     app = _app_mod()
     app_root, app_state = _app_state(fresh=True)
+    wanted = str((body.model if body else "") or "").strip()
     if app_root:
         inst = app.ready_instance(app_state) or app.resident_instance(app_state)
         if inst is not None and inst.get("id"):
+            inst_model = _instance_model_id(inst)
+            if wanted and inst_model and wanted != inst_model:
+                # The row asked for another model; never take down the one that is resident.
+                return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
+                        "note": f"{wanted} is not resident"}
             code, payload = app.unload_instance(app_root, str(inst["id"]), _UNLOAD_TIMEOUT)
             if code == 200:
-                return {"ok": True, "unloaded": [str(inst.get("model") or "model")],
+                return {"ok": True, "unloaded": [inst_model or "model"],
                         "app_owned": bool(app_pid),
                         "status": (payload or {}).get("status")
                         if isinstance(payload, dict) else None}
@@ -762,7 +830,6 @@ def unload(body: _UnloadBody | None = None) -> Any:
                     "error": f"unload answered HTTP {code}"}
 
     loaded, model, _ctx, _state = _served_state(root, key)
-    wanted = str((body.model if body else "") or "").strip()
     if wanted and model and wanted != model:
         # Not a failure: the row's action is stateful and can race a poll, so a model that
         # is already gone is exactly the requested end state.
@@ -867,6 +934,7 @@ def _app_load_worker(model: str) -> None:
     """
     app = _app_mod()
     settings = _settings()
+    global _WORKER_IN_FLIGHT
     try:
         app_root, _state = _app_state(fresh=True)
         if not app_root:
@@ -889,6 +957,10 @@ def _app_load_worker(model: str) -> None:
                 return
 
         _set_busy(loading=True, phase="loading", target=model, error="")
+        pre_state = app.app_state(app_root, _PROBE_TIMEOUT)
+        seen_jobs = {json.dumps(job, sort_keys=True, default=str)
+                     for job in (pre_state.get("jobs") or [] if isinstance(pre_state, dict) else [])
+                     if isinstance(job, dict)}
         if model:
             code, payload = app.load_model(app_root, model)
             if code not in (200, 202):
@@ -901,19 +973,27 @@ def _app_load_worker(model: str) -> None:
                 return
 
         _set_busy(loading=True, phase="waiting-resident", target=model, error="")
-        inst = app.wait_ready(app_root, _LOAD_TIMEOUT, poll_s=2.0)
+        inst = app.wait_ready(app_root, _LOAD_TIMEOUT, poll_s=2.0, model=model,
+                              ignore_jobs=seen_jobs)
         if inst is None:
             # The app's own job list says why (its last error job, when one exists).
             state = app.app_state(app_root)
             reason = ""
-            for job in reversed(state.get("jobs") or []):
-                if isinstance(job, dict) and job.get("state") in ("error", "cancelled"):
-                    reason = str(job.get("error") or job.get("summary") or "")
+            jobs = state.get("jobs") if isinstance(state, dict) else None
+            for job in reversed(jobs or []):
+                if not isinstance(job, dict):
+                    continue
+                status = str(job.get("state") or job.get("status") or "").lower()
+                if status in ("error", "failed", "cancelled", "canceled"):
+                    err = job.get("error")
+                    if isinstance(err, dict):
+                        err = err.get("message") or err.get("detail") or ""
+                    reason = str(err or job.get("summary") or "")
                     break
             _set_busy(loading=False, phase="error",
                       error=reason[:280] or "the app's model did not become ready")
             return
-        _set_busy(loading=False, phase="done", target=str(inst.get("model") or model),
+        _set_busy(loading=False, phase="done", target=_instance_model_id(inst) or model,
                   error="", warning="")
     except Exception as exc:  # health: allow BLE001
         _set_busy(loading=False, phase="error", error=f"{type(exc).__name__}: {exc}"[:300])
@@ -953,7 +1033,8 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
             return
 
         _set_busy(loading=True, phase="loading", target=model, error="")
-        code, payload = _post_json(f"{live}/v1/load", key, {}, 60.0)
+        code, payload = _post_json(f"{live}/v1/load", key,
+                                   {"model": model} if model else {}, 60.0)
         if code not in (200, 202):
             detail = ""
             if isinstance(payload, dict):
@@ -968,7 +1049,11 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
         ctx = 0
         while time.time() < deadline:
             loaded, served, ctx, _state = _served_state(live, key)
-            if loaded and (not model or not served or served == model):
+            if loaded and served and model and served.strip().lower() != model.strip().lower():
+                _set_busy(loading=False, phase="error",
+                          error=f"Strata serves {served}, not the selected {model}")
+                return
+            if loaded and (not model or not served or served.strip().lower() == model.strip().lower()):
                 warning = ""
                 if ctx and ctx < 64000:
                     warning = (f"Strata serves a {ctx:,}-token window, below Hermes' 64K "
@@ -1002,18 +1087,20 @@ def load_model_route(payload: _LoadBody | None = None) -> Any:
         if _WORKER_IN_FLIGHT:
             return {"ok": True, "accepted": True, "target": model, "already": True}
         _WORKER_IN_FLIGHT = True
-    _set_busy(loading=True, phase="starting", target=model, error="", warning="", since=time.time())
-
-    # App-first: with prefer_app (default) the desktop app loads the model, so its GUI
-    # always knows the instance. The app's own exe must exist for this to be possible.
-    app_root, _state = _app_state()
-    use_app = settings.get("prefer_app") is not False and (
-        bool(app_root) or _launcher().desktop_app_exe(
-            _launcher().find_home(str(settings.get("strata_home") or ""))) is not None)
-    target_worker = _app_load_worker if use_app else _load_worker
-    worker_args = (model,) if use_app else (root, key, model, bool(settings["autostart"]))
 
     try:
+        _set_busy(loading=True, phase="starting", target=model, error="", warning="",
+                  since=time.time())
+
+        # App-first: with prefer_app (default) the desktop app loads the model, so its GUI
+        # always knows the instance. The app's own exe must exist for this to be possible.
+        app_root, _state = _app_state()
+        use_app = _as_bool(settings.get("prefer_app"), True) and (
+            bool(app_root) or _launcher().desktop_app_exe(
+                _launcher().find_home(str(settings.get("strata_home") or ""))) is not None)
+        target_worker = _app_load_worker if use_app else _load_worker
+        worker_args = (model,) if use_app else (root, key, model, bool(settings["autostart"]))
+
         threading.Thread(target=target_worker, daemon=True, args=worker_args).start()
     except Exception as exc:  # health: allow BLE001
         with _BUSY_LOCK:
@@ -1021,8 +1108,12 @@ def load_model_route(payload: _LoadBody | None = None) -> Any:
         _set_busy(loading=False, phase="error", error=str(exc)[:200])
         return JSONResponse(status_code=500, content={"ok": False, "error": str(exc)[:200]})
 
+    try:
+        starting_backend = _live_root(root, key) is None
+    except Exception:  # health: allow BLE001 -- the worker owns the real state now
+        starting_backend = False
     return {"ok": True, "accepted": True, "target": model, "via_app": use_app,
-            "starting_backend": _live_root(root, key) is None}
+            "starting_backend": starting_backend}
 
 
 _TOGGLE_KEYS = ("unload_on_switch", "autostart", "prefer_app")
@@ -1042,12 +1133,13 @@ def settings_write(payload: dict) -> Any:
 
     path = _PLUGIN_DIR / _OVERRIDE_NAME
     try:
-        current = _read_json_file(path)
-        written = {}
-        for key in keys:
-            written[key] = _as_bool(payload[key], current.get(key, True))
-            current[key] = written[key]
-        _write_json_atomic(path, current)
+        with _SETTINGS_WRITE_LOCK:
+            current = _read_json_file(path)
+            written = {}
+            for key in keys:
+                written[key] = _as_bool(payload[key], current.get(key, True))
+                current[key] = written[key]
+            _write_json_atomic(path, current)
         global _SETTINGS_CACHE, _SETTINGS_AT
         _SETTINGS_CACHE, _SETTINGS_AT = None, 0.0
     except PermissionError as exc:
