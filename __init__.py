@@ -120,6 +120,10 @@ class _WatcherRetired(BaseException):
     """
 _LAST_APP_FAIL_AT = 0.0
 _START_IN_FLIGHT = False
+#: Set by ``_start_via_app``'s installed guard when it refuses a load job because the
+#: model is not installed. The headless fallback must then not start a *different* model
+#: and pretend the pick worked -- the turn should fail clearly instead.
+_APP_REFUSED_UNINSTALLED = False
 _SYNC_IN_FLIGHT = False
 _UNLOAD_IN_FLIGHT = False
 _PRELOAD_IN_FLIGHT = False
@@ -810,23 +814,29 @@ def _last_loaded_model() -> str:
         return ""
 
 
-def _selected_model(home: Path | None = None) -> dict | None:
+def _selected_model(home: Path | None = None, want: str = "") -> dict | None:
     """The model to serve: Strata's current selection, not a saved profile.
 
-    Order: the id ``providers.strata.model`` names (what Hermes last served), then the
-    model the Strata app loaded last, then the first installed model whose components are
+    Order: the requested model (a Hermes pick, when it is installed), then the id
+    ``providers.strata.model`` names (what Hermes last served), then the model the
+    Strata app loaded last, then the first installed model whose components are
     present, then the first installed model.
     """
     models = _installed_models(home)
     if not models:
         return None
-    try:
-        want = str(_settings().get("model") or "").strip()
-    except Exception:  # health: allow BLE001
-        want = ""
-    if want:
+    requested = str(want or "").strip()
+    if requested:
         for entry in models:
-            if str(entry.get("id") or entry.get("name") or "") == want:
+            if str(entry.get("id") or entry.get("name") or "") == requested:
+                return entry
+    try:
+        want_cfg = str(_settings().get("model") or "").strip()
+    except Exception:  # health: allow BLE001
+        want_cfg = ""
+    if want_cfg:
+        for entry in models:
+            if str(entry.get("id") or entry.get("name") or "") == want_cfg:
                 return entry
     last = _last_loaded_model()
     if last:
@@ -863,29 +873,33 @@ def _pin_own_profile(home: Path | None, name: str, source: str) -> str:
     return ""
 
 
-def _provision_profile(home: Path | None, name: str) -> str:
+def _provision_profile(home: Path | None, name: str, want: str = "") -> str:
     """Serve Strata's currently selected model without needing a saved profile.
 
     Finds the installed run config Strata would start (``strata models list``) and pins the
     plugin's own profile at it (``profile create``, or ``profile use-config`` when it
     already exists). So a machine that never opened the GUI -- or one whose app profile
     lost its run config -- can still start, and switching models in Strata is picked up.
+    When *want* names an installed model (a Hermes pick), that one is served instead.
     Returns the profile name, or ``""`` when no installed model exists.
     """
-    model = _selected_model(home)
+    model = _selected_model(home, want=want)
     if not model:
         return ""
     return _pin_own_profile(home, name, str(model.get("source_config") or ""))
 
 
-def _discover_profile(home: Path | None = None) -> str:
+def _discover_profile(home: Path | None = None, model: str = "") -> str:
     """Which saved profile to start.
 
     The plugin setting wins. Otherwise: the desktop app's own profile (``app-*``) when its
     run config is readable, then a profile this plugin provisioned, then the only startable
     profile. With nothing startable -- or when our own profile points at a model Strata no
-    longer selects -- it binds the plugin profile to Strata's current selection. All through
-    the documented ``strata profile``/``strata models`` CLI; never by parsing Strata's files.
+    longer selects -- it binds the plugin profile to Strata's current selection. When
+    *model* names an installed model (a Hermes pick), our own profile is repinned to it
+    first, so the headless fallback starts the picked model, not the stale one the
+    profile was pinned to. All through the documented ``strata profile``/``strata models``
+    CLI; never by parsing Strata's files.
     """
     global _PROFILE_CACHE
     try:
@@ -895,8 +909,10 @@ def _discover_profile(home: Path | None = None) -> str:
     if configured:
         return configured
 
+    # A pick changes the answer, so the cache must not serve a profile pinned to the
+    # previous model: recompute whenever a model is requested.
     now = time.monotonic()
-    if _PROFILE_CACHE is not None and (now - _PROFILE_CACHE[0]) < PROFILE_TTL_S:
+    if not model and _PROFILE_CACHE is not None and (now - _PROFILE_CACHE[0]) < PROFILE_TTL_S:
         return _PROFILE_CACHE[1]
 
     home = home or _strata_home()
@@ -912,13 +928,14 @@ def _discover_profile(home: Path | None = None) -> str:
 
     if profile in startable:
         if profile == name:
-            # Our own profile follows Strata's current selection.
-            selected = _selected_model(home)
+            # Our own profile follows Strata's current selection -- and a Hermes pick
+            # (when it is installed) wins over the stale provider default.
+            selected = _selected_model(home, want=model)
             source = str((selected or {}).get("source_config") or "")
             if source and source != startable[profile]:
                 profile = _pin_own_profile(home, name, source) or profile
     else:
-        provisioned = _provision_profile(home, name)
+        provisioned = _provision_profile(home, name, want=model)
         if provisioned:
             profile = provisioned
             _publish_runtime(provisioned_profile=provisioned)
@@ -1015,6 +1032,8 @@ def _start_via_app(home: Path | None, model: str) -> bool:
     the instance it owns (``--die-with-pid``), so nothing is ever "invisible" to it.
     """
     app = _app()
+    global _APP_REFUSED_UNINSTALLED
+    _APP_REFUSED_UNINSTALLED = False
     root = _app_host()
     if root is None:
         ok, error = _launcher().spawn_desktop_app(home, log_path=_PLUGIN_DIR / _APP_LOG_NAME)
@@ -1074,6 +1093,7 @@ def _start_via_app(home: Path | None, model: str) -> bool:
     # app itself decides (and a model already being served/loaded keeps the start).
     if installed and model not in installed and not already:
         logger.warning("strata-lifecycle: %s is not installed in Strata; refusing to submit a load job", model)
+        _APP_REFUSED_UNINSTALLED = True
         return False
     code, payload = app.load_model(root, model)
     if code not in (200, 202):
@@ -1135,7 +1155,7 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     (app missing, host API dead, app refused) and the only path when ``prefer_app`` is off.
     """
     global _LAST_FAILED_START, _START_IN_FLIGHT, _LAST_START_ERROR, _LAST_START_AT
-    global _BOUND_UNHEALTHY_UNTIL, _LAST_APP_FAIL_AT
+    global _BOUND_UNHEALTHY_UNTIL, _LAST_APP_FAIL_AT, _APP_REFUSED_UNINSTALLED
     provider = str(_settings().get("provider") or DEFAULT_PROVIDER)
 
     # The app host can remain up after it idle-unloads the engine. Its engine port may
@@ -1213,7 +1233,11 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
         return None
 
     home = _strata_home()
-    profile = _discover_profile(home)
+    profile = _discover_profile(home, model=model)
+
+    # The installed guard (in _start_via_app) sets this when the pick is uninstalled; the
+    # check below must see only this turn's refusal, never a stale one from the last turn.
+    _APP_REFUSED_UNINSTALLED = False
 
     # The app-first path: model through the desktop app (GUI-visible, tray). Anything the
     # app loads serves on the app's engine port (18500+), so adopt whichever candidate
@@ -1261,6 +1285,15 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
             finally:
                 with _STATE_LOCK:
                     _START_IN_FLIGHT = False
+
+    # The installed guard refused: the picked model is not installed, so a headless start
+    # would load a *different* model (the profile's) and the turn would still 404 on the
+    # pick. Fail this turn instead of pretending -- the pick needs installing in Strata.
+    if _APP_REFUSED_UNINSTALLED:
+        _APP_REFUSED_UNINSTALLED = False
+        logger.info("strata-lifecycle: %s is not installed; not loading a different model "
+                    "headless", model)
+        return None
 
     with _STATE_LOCK:
         if _START_IN_FLIGHT:

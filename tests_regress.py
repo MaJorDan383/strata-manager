@@ -541,7 +541,7 @@ def test_ensure_running() -> None:
 
     agent._launcher = lambda: fake_launcher
     agent._strata_home = lambda: Path("C:/fake/Strata")
-    agent._discover_profile = lambda home=None: "app-1"
+    agent._discover_profile = lambda home=None, model="": "app-1"
     # Headless suite: the app-first path is off and never probed.
     agent._settings = lambda: {"provider": "strata", "prefer_app": False,
                                "base_url": "http://127.0.0.1:18500"}
@@ -619,7 +619,7 @@ def test_ensure_running() -> None:
         # No profile: refuse with a message that says what to set.
         reset()
         agent.START_BACKOFF_S = 0.0
-        agent._discover_profile = lambda home=None: ""
+        agent._discover_profile = lambda home=None, model="": ""
         check("start/no-profile",
               agent._ensure_running("http://127.0.0.1:18500/v1", "k") is None)
         check("start/no-profile-message", "profile" in agent._LAST_START_ERROR.lower(),
@@ -1193,7 +1193,7 @@ def test_app_start_path() -> None:
     agent._APP = fake_app
     agent._launcher = lambda: fake_launcher
     agent._strata_home = lambda: Path("C:/fake/Strata")
-    agent._discover_profile = lambda home=None: "app-1"
+    agent._discover_profile = lambda home=None, model="": "app-1"
     agent._settings = lambda: {"provider": "strata", "prefer_app": True,
                                "base_url": "http://127.0.0.1:18500", "model": "glimmer-gsq-rco-iq3_s"}
     agent._health = lambda *a, **k: None            # nothing serves until the app loads
@@ -1360,7 +1360,7 @@ def test_model_not_installed_refuses_immediately() -> None:
     agent._APP = fake_app
     agent._launcher = lambda: fake_launcher
     agent._strata_home = lambda: Path("C:/fake/Strata")
-    agent._discover_profile = lambda home=None: "app-1"
+    agent._discover_profile = lambda home=None, model="": "app-1"
     agent._settings = lambda: {"provider": "strata", "prefer_app": True,
                                "base_url": "http://127.0.0.1:47831/v1",
                                "model": "not-installed-model"}
@@ -1380,10 +1380,10 @@ def test_model_not_installed_refuses_immediately() -> None:
         check("model-not-installed/no-load-posted",
               not any(c.startswith("load:") for c in calls),
               f"calls: {calls}")
-        # Headless fallback still runs (documented fallback when app path fails)
-        # The REAL fix is that no doomed app job was posted
-        check("model-not-installed/headless-fallback-runs",
-              len(spawned_headless) == 1,
+        # Headless fallback does NOT run now: the installed guard refused because the
+        # model is not installed, so starting a different model headless would 404.
+        check("model-not-installed/no-headless-fallback",
+              len(spawned_headless) == 0,
               f"spawned_headless: {spawned_headless}")
         # Should have armed the app backoff (so next turn skips app wait)
         check("model-not-installed/backoff-armed",
@@ -1403,6 +1403,151 @@ def test_model_not_installed_refuses_immediately() -> None:
         agent.APP_LOAD_WAIT_S = 26.0
         agent._LAST_APP_FAIL_AT = 0.0
         agent._LAST_FAILED_START = 0.0
+
+
+def test_pick_starts_requested_model() -> None:
+    """A Hermes pick must start the picked model, not the profile's stale one.
+
+    Two halves: ``_discover_profile`` repins the plugin's own profile to the
+    picked model (when installed), and the installed guard's refusal must not
+    fall through to a headless start of a *different* model.
+    """
+    # 1. _selected_model: the requested model wins when it is installed.
+    original_installed = agent._installed_models
+    original_settings = agent._settings
+    original_last = agent._last_loaded_model
+    agent._installed_models = lambda home: [
+        {"id": "a", "component_status": "missing", "source_config": "C:/fake/a.json"},
+        {"id": "b", "component_status": "present", "source_config": "C:/fake/b.json"},
+    ]
+    agent._settings = lambda: {"model": "a", "provision_profile": "hermes"}
+    agent._last_loaded_model = lambda: "a"
+    try:
+        eq("pick/selected-requested", agent._selected_model(want="b")["id"], "b")
+        eq("pick/selected-falls-back", agent._selected_model(want="zzz")["id"], "a")
+        eq("pick/selected-no-want", agent._selected_model()["id"], "a")
+    finally:
+        agent._installed_models = original_installed
+        agent._settings = original_settings
+        agent._last_loaded_model = original_last
+
+    # 2. _discover_profile repins the plugin's own profile to the picked model.
+    original_entries = agent._profile_entries
+    original_pin = agent._pin_own_profile
+    pinned: list[tuple] = []
+    agent._profile_entries = lambda home: [
+        {"id": "hermes", "source_config": "C:/fake/a.json"},
+        {"id": "app-1", "source_config": "C:/fake/app.json"},
+    ]
+    agent._pin_own_profile = lambda home, name, source: (
+        pinned.append((name, source)), "hermes")[1]
+    agent._settings = lambda: {"profile": "", "provision_profile": "hermes"}
+    agent._installed_models = lambda home: [
+        {"id": "a", "component_status": "present", "source_config": "C:/fake/a.json"},
+        {"id": "b", "component_status": "present", "source_config": "C:/fake/b.json"},
+    ]
+    agent._PROFILE_CACHE = None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            # _source_exists checks real files; make hermes's exist, app-1's not
+            # (as in production, where app-1's run config was gone, so the headless
+            # fallback used the plugin's own profile).
+            Path(tmp, "a.json").write_text("{}", encoding="utf-8")
+            Path(tmp, "b.json").write_text("{}", encoding="utf-8")
+            agent._profile_entries = lambda home: [
+                {"id": "hermes", "source_config": str(Path(tmp, "a.json"))},
+                {"id": "app-1", "source_config": str(Path(tmp, "gone.json"))},
+            ]
+            agent._pin_own_profile = lambda home, name, source: (
+                pinned.append((name, source)), "hermes")[1]
+            eq("pick/discover-repins",
+               agent._discover_profile(Path("C:/fake"), model="b"), "hermes")
+            check("pick/repin-target",
+                  ("hermes", "C:/fake/b.json") in pinned, str(pinned))
+    finally:
+        agent._profile_entries = original_entries
+        agent._pin_own_profile = original_pin
+        agent._PROFILE_CACHE = None
+
+    # 3. _ensure_running: guard refusal must not fall through to headless.
+    app = load("strata_app_under_test4", "strata_app.py")
+    original_app = agent._APP
+    original_launcher = agent._launcher
+    original_home = agent._strata_home
+    original_profile = agent._discover_profile
+    spawned_headless: list[str] = []
+    discovered: list[str] = []
+    app_state: dict = {"host": True, "instances": [], "external": [],
+                       "load_code": (202, {"id": "job-1"}),
+                       "installed": ["other-model"], "open_ports": set()}
+
+    def find_host(port=app.DEFAULT_HOST_PORT):
+        return f"http://127.0.0.1:{port}" if app_state["host"] else None
+
+    def app_state_of(_root, timeout=0):
+        return {"external": list(app_state["external"]),
+                "instances": list(app_state["instances"]),
+                "installed": {"models": [{"model": m, "ready": True}
+                                         for m in app_state["installed"]]},
+                "jobs": []}
+
+    fake_app = types.SimpleNamespace(
+        DEFAULT_HOST_PORT=app.DEFAULT_HOST_PORT,
+        find_host=find_host, app_state=app_state_of,
+        ready_instance=app.ready_instance, resident_instance=app.resident_instance,
+        external_running=app.external_running, installed_ids=app.installed_ids,
+        load_model=lambda root, model, **k: app_state["load_code"],
+        unload_instance=lambda *a, **k: (200, {}),
+        unload_any=lambda *a, **k: (200, {}),
+        wait_ready=lambda root, deadline_s, poll_s=2.0: None)
+
+    fake_launcher = types.SimpleNamespace(
+        port_open=lambda host, port, timeout=0: port in app_state["open_ports"],
+        spawn_desktop_app=lambda home, log_path=None: (True, ""),
+        spawn_runtime_start=lambda home, profile, wait_s=300, log_path=None: (
+            spawned_headless.append(profile), (True, ""))[1],
+        run_cli_json=lambda *a, **k: (True, {}),
+        read_tail=lambda path=None, max_chars=240: "",
+        PORT_CANDIDATES=(18500, 18501, 18502, 8080, 8081))
+
+    def discover(home=None, model=""):
+        discovered.append(model)
+        return "app-1"
+
+    agent._APP = fake_app
+    agent._launcher = lambda: fake_launcher
+    agent._strata_home = lambda: Path("C:/fake/Strata")
+    agent._discover_profile = discover
+    agent._settings = lambda: {"provider": "strata", "prefer_app": True,
+                               "base_url": "http://127.0.0.1:18500",
+                               "model": "other-model"}
+    agent._health = lambda *a, **k: None
+    agent.APP_HOST_WAIT_S = 0.2
+    agent.APP_LOAD_WAIT_S = 0.2
+    agent._LAST_APP_FAIL_AT = 0.0
+    agent._LAST_FAILED_START = 0.0
+    agent._APP_REFUSED_UNINSTALLED = False
+    try:
+        # Picked model is not in the installed list: the guard refuses, and the
+        # headless fallback must not start a different model and pretend.
+        out = agent._ensure_running("http://127.0.0.1:18500/v1", "k",
+                                   model="picked-model")
+        check("pick/no-headless-on-guard-refusal", not spawned_headless,
+              f"spawned_headless: {spawned_headless}")
+        check("pick/returns-none-on-uninstalled", out is None, f"out: {out}")
+        check("pick/flag-reset", agent._APP_REFUSED_UNINSTALLED is False)
+        check("pick/discover-got-model", "picked-model" in discovered,
+              f"discovered: {discovered}")
+    finally:
+        agent._APP = original_app
+        agent._launcher = original_launcher
+        agent._strata_home = original_home
+        agent._discover_profile = original_profile
+        agent.APP_HOST_WAIT_S = 45.0
+        agent.APP_LOAD_WAIT_S = 26.0
+        agent._LAST_APP_FAIL_AT = 0.0
+        agent._LAST_FAILED_START = 0.0
+        agent._APP_REFUSED_UNINSTALLED = False
 
 
 # ── package wiring ──────────────────────────────────────────────────────────
@@ -1653,6 +1798,7 @@ def main() -> int:
                test_catalog, test_http_parsing, test_sync, test_read_tail, test_profiles,
                test_provision, test_selection, test_adopt_endpoint, test_ensure_running,
                test_app_module, test_app_start_path, test_model_not_installed_refuses_immediately,
+               test_pick_starts_requested_model,
                test_classification, test_turn_hooks, test_load_sync, test_dashboard,
                test_dashboard_shared_module_fresh, test_dashboard_app_worker_releases_flag,
                test_package, test_tray_parking,
