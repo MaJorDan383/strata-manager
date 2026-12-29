@@ -1060,6 +1060,21 @@ def _start_via_app(home: Path | None, model: str) -> bool:
     if not model:
         logger.warning("strata-lifecycle: the app is up but no model id is known to load")
         return False
+    # Never submit a load job the app will reject: a model that isn't installed (and
+    # isn't already being loaded/served) can never become ready, so asking would only
+    # dump a failing job into the app and burn the turn's wait budget. The app itself
+    # would refuse it -- we just fail fast and let the backoff stop the retry loop.
+    installed = app.installed_ids(state)
+    already = any(_instance_model_matches(inst, model)
+                  for inst in (app.ready_instance(state), app.resident_instance(state))
+                  if inst is not None)
+    # Only refuse when we can confirm the model is not installed: a positive installed
+    # list that excludes it means the app will reject the job (it does: "not installed").
+    # An empty/unknown list means we can't confirm either way — proceed as before so the
+    # app itself decides (and a model already being served/loaded keeps the start).
+    if installed and model not in installed and not already:
+        logger.warning("strata-lifecycle: %s is not installed in Strata; refusing to submit a load job", model)
+        return False
     code, payload = app.load_model(root, model)
     if code not in (200, 202):
         logger.warning("strata-lifecycle: the app refused the load job (HTTP %s: %s)",

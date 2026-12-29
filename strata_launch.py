@@ -962,6 +962,22 @@ def close_app_window_to_tray(pid: int, *, wait_s: float = 90.0) -> bool:
                         dwm.DwmSetWindowAttribute(hwnd, 13, ctypes.byref(value),
                                                   ctypes.sizeof(value))
                     cloaked.discard(hwnd)
+                # A parked window is still iconic (minimized) from the off-screen loading
+                # treatment: the shell's tray "Open Strata" calls show() -> SW_SHOW, which
+                # does not un-minimize an iconic window, so clicking the tray icon brought
+                # nothing up. Clear the minimized state while the window is still tucked
+                # off-screen (SW_SHOWNOACTIVATE restores to normal without activating), then
+                # hide it again; the tray's show() then lands on a normal window at home.
+                if not user32.IsWindowVisible(hwnd) and user32.IsIconic(hwnd):
+                    user32.ShowWindowAsync(hwnd, 4)      # SW_SHOWNOACTIVATE: un-minimize
+                    deadline = time.monotonic() + 1.0
+                    while time.monotonic() < deadline and user32.IsIconic(hwnd):
+                        time.sleep(0.01)
+                    if not user32.IsIconic(hwnd):
+                        user32.ShowWindowAsync(hwnd, 0)  # SW_HIDE: back to the tray
+                        deadline = time.monotonic() + 1.0
+                        while time.monotonic() < deadline and user32.IsWindowVisible(hwnd):
+                            time.sleep(0.01)
                 if home:
                     user32.SetWindowPos(hwnd, None, home[0][0], home[0][1], 0, 0,
                                         no_activate)

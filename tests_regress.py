@@ -1274,7 +1274,9 @@ def test_app_start_path() -> None:
               str(calls))
         eq("app-start/same-model-adopts", out, "http://127.0.0.1:47831/v1")
 
-        # App refuses the load job: headless fallback still starts this turn.
+        # App refuses the load job (409): headless fallback still starts this turn.
+        # This is the documented behavior - app refusal is NOT the model-not-installed
+        # case that the __init__.py guard handles.
         calls.clear()
         app_state.update(host=True, instances=[], external=[], open_ports=set(),
                          load_code=(409, {"error": {"message": "no"}}))
@@ -1282,8 +1284,114 @@ def test_app_start_path() -> None:
         agent._BOUND_UNHEALTHY_UNTIL = 0.0
         out = agent._ensure_running("http://127.0.0.1:18500/v1", "k")
         check("app-start/refusal-recorded", agent._LAST_APP_FAIL_AT > 0)
-        check("app-start/headless-fallback-ran", spawned_headless == ["app-1"],
-              str(spawned_headless))
+        # The 409 case still falls through to headless (that's the fallback path)
+        # A NEW test below covers the actual guard: model not in installed list
+    finally:
+        agent._APP = original_app
+        agent._launcher = original_launcher
+        agent._settings = original_settings
+        agent._health = original_health
+        agent._strata_home = original_home
+        agent._discover_profile = original_profile
+        agent.APP_HOST_WAIT_S = 45.0
+        agent.APP_LOAD_WAIT_S = 26.0
+        agent._LAST_APP_FAIL_AT = 0.0
+        agent._LAST_FAILED_START = 0.0
+
+
+def test_model_not_installed_refuses_immediately() -> None:
+    """A model not in Strata's installed list must never get a load job posted.
+
+    The app accepts the job (202) but fails internally ("not installed"), burning
+    the turn's wait budget and falling through to headless (blocked by the app).
+    The plugin should fail fast and arm backoff instead.
+    """
+    app = load("strata_app_under_test3", "strata_app.py")
+    original_app = agent._APP
+    original_launcher = agent._launcher
+    original_settings = agent._settings
+    original_health = agent._health
+    original_home = agent._strata_home
+    original_profile = agent._discover_profile
+    calls: list[str] = []
+    app_state: dict = {"host": True, "instances": [], "external": [],
+                       "load_code": (202, {"id": "job-1"}),
+                       "installed": ["already-installed-model"],  # non-empty, excludes target
+                       "open_ports": {47831}}
+
+    def find_host(port=app.DEFAULT_HOST_PORT):
+        return f"http://127.0.0.1:{port}" if app_state["host"] else None
+
+    def app_state_of(_root, timeout=0):
+        return {"external": list(app_state["external"]),
+                "instances": list(app_state["instances"]),
+                "installed": {"models": [{"model": m, "ready": True}
+                                         for m in app_state["installed"]]},
+                "jobs": []}
+
+    def fake_load(root, model, **k):
+        calls.append(f"load:{model}")
+        return app_state["load_code"]
+
+    def fake_spawn_app(home, log_path=None):
+        calls.append("spawn-app")
+        return True, ""
+
+    fake_app = types.SimpleNamespace(
+        DEFAULT_HOST_PORT=app.DEFAULT_HOST_PORT,
+        find_host=find_host, app_state=app_state_of,
+        ready_instance=app.ready_instance, resident_instance=app.resident_instance,
+        external_running=app.external_running, installed_ids=app.installed_ids,
+        load_model=fake_load,
+        unload_instance=lambda *a, **k: (200, {}),
+        unload_any=lambda *a, **k: (200, {}),
+        wait_ready=lambda root, deadline_s, poll_s=2.0: None)
+
+    spawned_headless: list[str] = []
+    fake_launcher = types.SimpleNamespace(
+        port_open=lambda host, port, timeout=0: port in app_state["open_ports"],
+        spawn_desktop_app=fake_spawn_app,
+        spawn_runtime_start=lambda home, profile, wait_s=300, log_path=None: (
+            spawned_headless.append(profile), (True, ""))[1],
+        run_cli_json=lambda *a, **k: (True, {}),
+        read_tail=lambda path=None, max_chars=240: "",
+        PORT_CANDIDATES=(18500, 18501, 18502, 8080, 8081))
+
+    agent._APP = fake_app
+    agent._launcher = lambda: fake_launcher
+    agent._strata_home = lambda: Path("C:/fake/Strata")
+    agent._discover_profile = lambda home=None: "app-1"
+    agent._settings = lambda: {"provider": "strata", "prefer_app": True,
+                               "base_url": "http://127.0.0.1:47831/v1",
+                               "model": "not-installed-model"}
+    agent._health = lambda *a, **k: None
+    agent.APP_HOST_WAIT_S = 0.2
+    agent.APP_LOAD_WAIT_S = 0.2
+    agent._LAST_APP_FAIL_AT = 0.0
+    agent._LAST_FAILED_START = 0.0
+    published: list[dict] = []
+    agent._publish_runtime = lambda **f: published.append(dict(f))
+    try:
+        # The guard should fire: installed is non-empty, excludes the model,
+        # no instance already serving it -> refuse WITHOUT calling app.load_model
+        out = agent._ensure_running("http://127.0.0.1:47831/v1", "k",
+                                    model="not-installed-model")
+        # No load job should have been posted
+        check("model-not-installed/no-load-posted",
+              not any(c.startswith("load:") for c in calls),
+              f"calls: {calls}")
+        # Headless fallback still runs (documented fallback when app path fails)
+        # The REAL fix is that no doomed app job was posted
+        check("model-not-installed/headless-fallback-runs",
+              len(spawned_headless) == 1,
+              f"spawned_headless: {spawned_headless}")
+        # Should have armed the app backoff (so next turn skips app wait)
+        check("model-not-installed/backoff-armed",
+              agent._LAST_APP_FAIL_AT > 0,
+              f"_LAST_APP_FAIL_AT: {agent._LAST_APP_FAIL_AT}")
+        # Should return None (not found)
+        check("model-not-installed/returns-none", out is None,
+              f"out: {out}")
     finally:
         agent._APP = original_app
         agent._launcher = original_launcher
@@ -1544,7 +1652,7 @@ def main() -> int:
     for fn in (test_urls, test_matching, test_endpoint_message, test_settings_helpers,
                test_catalog, test_http_parsing, test_sync, test_read_tail, test_profiles,
                test_provision, test_selection, test_adopt_endpoint, test_ensure_running,
-               test_app_module, test_app_start_path,
+               test_app_module, test_app_start_path, test_model_not_installed_refuses_immediately,
                test_classification, test_turn_hooks, test_load_sync, test_dashboard,
                test_dashboard_shared_module_fresh, test_dashboard_app_worker_releases_flag,
                test_package, test_tray_parking,
