@@ -1,5 +1,5 @@
 name: strata-lifecycle
-version: "1.5.0"
+version: "1.5.1"
 description: "Keep Strata's served model in the Hermes picker and start it on demand — through the desktop app (tray-resident, GUI-visible) by default, or headless."
 license: "MIT"
 platforms: ["windows"]

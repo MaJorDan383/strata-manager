@@ -36,7 +36,9 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
-  useQuery
+  host,
+  useQuery,
+  useValue
 } from '@hermes/plugin-sdk'
 import { useEffect, useRef, useState } from 'react'
 import { jsx } from 'react/jsx-runtime'
@@ -73,11 +75,19 @@ function StrataChip({ ctx }) {
     queryFn: () => ctx.rest('/status'),
     refetchInterval: pollMs
   })
+  // The focused session's selected model, reactive: the renderer updates this the moment
+  // the picker changes selection -- even for a session-scoped pick that never writes
+  // config.yaml, which the Python config watcher cannot see.
+  const pickedModel = useValue(host.state.model)
   const [busyUnload, setBusy] = useState(false)
   const [busyLoad, setBusyLoad] = useState(false)
   const [notice, setNotice] = useState('')
   const timerRef = useRef(null)
   const aliveRef = useRef(true)
+  // null until the first effect run: the mount selection is a baseline, never a trigger.
+  const pickBaseline = useRef(null)
+  // the last picked id we auto-started, so a re-render cannot POST /load twice.
+  const autoLoadRef = useRef('')
 
   useEffect(() => {
     aliveRef.current = true
@@ -187,6 +197,49 @@ function StrataChip({ ctx }) {
       .then(() => status.refetch())
       .catch(() => {})
   }
+
+  // Pick-time prewarm. A session-scoped pick (the desktop default) writes neither
+  // config.yaml nor state.db until the first turn, so the Python watcher and the
+  // pre_api_request hook both wait for a prompt. The renderer's model atom updates on the
+  // pick itself; when it becomes a Strata selection the chip starts the load immediately.
+  // Change-only: the mount selection is a baseline (a plugin reload must not grab VRAM),
+  // and a model already resident or loading is never re-posted.
+  useEffect(() => {
+    const picked = String(pickedModel || '').trim()
+    if (pickBaseline.current === null) {
+      pickBaseline.current = picked
+      return
+    }
+    if (!picked || picked === pickBaseline.current) return
+    pickBaseline.current = picked
+
+    const d = status.data || {}
+    const known = new Set(
+      [
+        ...((d.models || []).map((m) => String((m && m.id) || '').toLowerCase())),
+        String(d.default_model || '').toLowerCase(),
+        String(d.configured_model || '').toLowerCase()
+      ].filter(Boolean)
+    )
+    const p = picked.toLowerCase()
+    // host.state.model carries no provider atom; match the id against this chip's own
+    // Strata inventory. Ids are distinctive, so exact / provider-prefix / substring all
+    // resolve a qualified ("strata/<id>") pick without matching another provider.
+    const isStrata = [...known].some(
+      (id) => id && (p === id || p.endsWith('/' + id) || p.includes(id))
+    )
+    if (!isStrata) return
+    if (d.autostart === false) return
+
+    const resident = (d.loaded || []).map((s) => String(s).toLowerCase())
+    if (resident.some((s) => s && (s === p || p.endsWith('/' + s) || s.includes(p)))) return
+    if ((d.busy && d.busy.loading) || busyLoad) return
+    if (autoLoadRef.current === p) return
+    autoLoadRef.current = p
+    load(picked)
+    // Only a picked-model change triggers this; the guards read the freshest status/load.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pickedModel])
 
   // No separate Load/Unload control: each model row carries its own action (Load, or Unload
   // for the model that is loaded). Only the progress line is global -- one load or unload
