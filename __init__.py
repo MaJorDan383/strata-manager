@@ -1170,6 +1170,41 @@ def _start_server(home: Path | None, profile: str) -> bool:
     return True
 
 
+_GUI_REGISTER_AT = 0.0
+
+
+def _register_gui_connection(base_url: str, key: str, model: str = "") -> None:
+    """Point the Strata GUI's external API connection at the background runtime.
+
+    The GUI treats any server it did not start as external and tells the user to
+    connect its API in Settings -> Models; writing that one entry means the next
+    GUI launch already lists the background model. Throttled: the GUI reads the
+    file at launch, so one write every 30 s is plenty and keeps turns cheap.
+    """
+    global _GUI_REGISTER_AT
+    now = time.monotonic()
+    if now - _GUI_REGISTER_AT < 30.0:
+        return
+    _GUI_REGISTER_AT = now
+    try:
+        health = _health(base_url, key, timeout=2.0) or {}
+        served = str(model or health.get("model") or "").strip()
+        if not served:
+            return
+        ctx = 0
+        for field in ("max_context", "context", "context_length"):
+            try:
+                ctx = int(health.get(field) or 0)
+            except (TypeError, ValueError):
+                ctx = 0
+            if ctx:
+                break
+        _launcher().register_gui_connection(base_url, key, served, ctx)
+    except Exception:  # health: allow BLE001 -- a GUI hint must never break a turn
+        logger.debug("strata-lifecycle: could not register the GUI connection",
+                     exc_info=True)
+
+
 def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     """Make sure Strata answers; start the model once if nothing is listening.
 
@@ -1239,7 +1274,9 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
         # server_up: false) forever while the model was loaded.
         _LAST_START_ERROR = ""
         _publish_runtime(server_up=True, last_start_error="")
-        return _adopt_endpoint(found, provider)
+        adopted = _adopt_endpoint(found, provider)
+        _register_gui_connection(adopted, key, model)
+        return adopted
 
     host, port = _host_port(base_url)
     launcher = _launcher()
@@ -1276,7 +1313,9 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
                 _LAST_START_ERROR = ""
                 _publish_runtime(server_up=True, last_start_error="")
                 logger.info("strata-lifecycle: Strata finished starting on %s", found)
-                return _adopt_endpoint(found, provider)
+                adopted = _adopt_endpoint(found, provider)
+                _register_gui_connection(adopted, key, model)
+                return adopted
             _BOUND_UNHEALTHY_UNTIL = time.monotonic() + BOUND_UNHEALTHY_BACKOFF_S
             logger.warning("strata-lifecycle: %s:%s is bound but never became healthy; not "
                            "starting a duplicate", host, port)
@@ -1375,7 +1414,9 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
         _LAST_START_ERROR = ""
         _publish_runtime(server_up=True, last_start_error="")
         logger.info("strata-lifecycle: Strata is up on %s", found)
-        return _adopt_endpoint(found, provider)
+        adopted = _adopt_endpoint(found, provider)
+        _register_gui_connection(adopted, key, model)
+        return adopted
 
     with _STATE_LOCK:
         _LAST_FAILED_START = time.monotonic()

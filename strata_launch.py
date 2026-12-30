@@ -1066,5 +1066,85 @@ def runtime_stop(home: Path | None, profile: str) -> tuple[bool, object]:
                         timeout=420.0)
 
 
+GUI_CONNECTION_ID = "7d3f9c2a-1b4e-4c6d-9a8f-2e5b0c1d3f47"
+GUI_CONNECTION_NAME = "Strata (background)"
+
+
+def gui_providers_file() -> Path:
+    """The Strata GUI's saved API connections (Settings -> Models)."""
+    return real_profile() / ".strata" / "data" / "model-providers.json"
+
+
+def register_gui_connection(base_url: str, api_key: str, model: str,
+                            context_max: int = 0, *, path: Path | None = None,
+                            name: str = GUI_CONNECTION_NAME) -> bool:
+    """Expose the background runtime to the Strata GUI as an external API connection.
+
+    Strata 0.2.47's GUI never re-adopts a runtime it did not start: any other server
+    is reported as "already running outside this UI" and the GUI's own Load refuses.
+    Its documented bridge is Settings -> Models -> connect its API, stored in
+    ``<home>/.strata/data/model-providers.json`` and read once when the GUI host
+    starts. Keeping one entry pointed at the live runtime makes the background model
+    show up in the GUI's picker the next time it is opened.
+
+    Idempotent: unchanged content is not rewritten and other connections are kept.
+    """
+    try:
+        url = str(base_url or "").strip().rstrip("/")
+        key = str(api_key or "").strip()
+        mid = str(model or "").strip()
+        if not url.startswith(("http://", "https://")) or not key or not mid:
+            return False
+        if not url.endswith("/v1"):
+            url += "/v1"
+        target = path if path is not None else gui_providers_file()
+        existing: list = []
+        if target.exists():
+            try:
+                raw = json.loads(target.read_text(encoding="utf-8-sig") or "[]")
+            except (OSError, ValueError):
+                return False          # never clobber a file we cannot parse
+            if not isinstance(raw, list):
+                return False
+            existing = raw
+        entry = {
+            "id": GUI_CONNECTION_ID,
+            "kind": "custom",
+            "provider": None,
+            "name": name,
+            "baseUrl": url,
+            "protocol": "openai-chat",
+            "apiKey": key,
+            "models": [{
+                "id": mid,
+                "name": mid,
+                "contextMax": int(context_max) if context_max else None,
+                "maxOutput": None,
+                "vision": False,
+                "reasoning": None,
+            }],
+        }
+        merged: list = []
+        placed = False
+        for row in existing:
+            if isinstance(row, dict) and row.get("id") == GUI_CONNECTION_ID:
+                if not placed:
+                    merged.append(entry)
+                    placed = True
+                continue
+            merged.append(row)
+        if not placed:
+            merged.append(entry)
+        if merged == existing:
+            return True
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        tmp.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+        return True
+    except Exception:  # health: allow BLE001 -- a GUI hint must never break a turn
+        return False
+
+
 def python_bits() -> str:
     return "py%s" % sys.version.split()[0]

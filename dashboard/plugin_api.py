@@ -1080,10 +1080,16 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
         _set_busy(loading=True, phase="waiting", target=model, error="")
         live = _wait_live_root(root, key, 90.0, strict=True)
         if not live:
-            # Headless never served (its run config's port is held, e.g. Basalt on
-            # 8080): the app load finds a free port itself. Hand off instead of
-            # POSTing /v1/load to the idle app host, which has no such route.
-            _app_load_worker(model)
+            # Background only: report the failure instead of launching the desktop
+            # app. The chip never opens the GUI; the runtime's own log says why.
+            tail = ""
+            try:
+                tail = _launcher().read_tail(_PLUGIN_DIR / "_strata_start.log") or ""
+            except Exception:
+                tail = ""
+            _set_busy(loading=False, phase="error",
+                      error=("the background runtime did not answer within 90s"
+                             + (f" ({tail})" if tail else ""))[:300])
             return
 
         _set_busy(loading=True, phase="loading", target=model, error="")
@@ -1113,6 +1119,11 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
                     warning = (f"Strata serves a {ctx:,}-token window, below Hermes' 64K "
                                f"floor — turns will be refused. Relaunch Strata with at "
                                f"least 64K context (--context 64k).")
+                try:
+                    _launcher().register_gui_connection(
+                        live, key, (served or model or "").strip(), ctx)
+                except Exception:
+                    pass
                 _set_busy(loading=False, phase="done", target=model or served, error="",
                           warning=warning)
                 return
@@ -1146,16 +1157,12 @@ def load_model_route(payload: _LoadBody | None = None) -> Any:
         _set_busy(loading=True, phase="starting", target=model, error="", warning="",
                   since=time.time())
 
-        # Headless first: with prefer_app off (default) `runtime start` loads the model
-        # and no app is spawned; the app reports it under `external` when opened later.
-        # With prefer_app on the desktop app loads the model, so its GUI always knows
-        # the instance. The app's own exe must exist for this to be possible.
-        app_root, _state = _app_state()
-        use_app = _as_bool(settings.get("prefer_app"), False) and (
-            bool(app_root) or _launcher().desktop_app_exe(
-                _launcher().find_home(str(settings.get("strata_home") or ""))) is not None)
-        target_worker = _app_load_worker if use_app else _load_worker
-        worker_args = (model,) if use_app else (root, key, model, bool(settings["autostart"]))
+        # Background only: the chip never launches the desktop app. `runtime start`
+        # loads the model headless and the GUI picks it up through its API
+        # connection (register_gui_connection), so opening the GUI later is enough.
+        use_app = False
+        target_worker = _load_worker
+        worker_args = (root, key, model, bool(settings["autostart"]))
 
         threading.Thread(target=target_worker, daemon=True, args=worker_args).start()
     except Exception as exc:  # health: allow BLE001

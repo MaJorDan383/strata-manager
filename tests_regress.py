@@ -916,6 +916,16 @@ def test_dashboard() -> None:
     # Dashboard suite is engine-path only: no app host, so /load takes the headless worker
     # and /unload falls through to the engine route.
     api._app_state = lambda fresh=False: ("", {})
+    api._app_mod = lambda: types.SimpleNamespace(
+        find_host=lambda *a, **k: None,
+        app_state=lambda *a, **k: {},
+        ready_instance=lambda *a, **k: None,
+        resident_instance=lambda *a, **k: None,
+        instances_of=lambda *a, **k: [],
+        external_running=lambda *a, **k: False,
+        installed_ids=lambda *a, **k: [],
+        load_model=lambda *a, **k: (0, {}),
+        wait_ready=lambda *a, **k: None)
     api._settings = lambda: {"provider": "strata", "prefer_app": False,
                              "base_url": "http://127.0.0.1:18500", "key_env": "K",
                              "autostart": True, "sync_models": True, "unload_on_switch": True,
@@ -1216,7 +1226,7 @@ def test_dashboard_load_worker_idle_app_host() -> None:
         def resident_instance(state):
             return None
 
-    def fake_live_root(root, key):
+    def fake_live_root(root, key, strict=False):
         live_calls[0] += 1
         return "http://127.0.0.1:47831" if live_calls[0] == 1 else "http://127.0.0.1:8080"
 
@@ -1258,7 +1268,7 @@ def test_dashboard_app_worker_releases_flag() -> None:
 
     class FakeApp:
         app_state = staticmethod(lambda root, timeout=1.5: {"jobs": []})
-        load_model = staticmethod(lambda root, model: (202, {"ok": True}))
+        load_model = staticmethod(lambda root, model, **kw: (202, {"ok": True}))
         wait_ready = staticmethod(
             lambda root, timeout, poll_s=2.0, model="", ignore_jobs=None:
             {"model": "m", "apiModelId": "m"})
@@ -2141,6 +2151,40 @@ def test_foreign_occupant_gate() -> None:
         agent.APP_LOAD_WAIT_S = 26.0
 
 
+def test_gui_connection_registration() -> None:
+    """The background runtime is registered as a GUI API connection, idempotently."""
+    launcher = load("strata_launch_gui_conn_under_test", "strata_launch.py")
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "model-providers.json"
+        p.write_text(json.dumps([{
+            "id": "other", "kind": "custom", "provider": None, "name": "Mine",
+            "baseUrl": "http://127.0.0.1:9000/v1", "protocol": "openai-chat",
+            "apiKey": "***", "models": [{"id": "x"}],
+        }]), encoding="utf-8")
+        ok = launcher.register_gui_connection("http://127.0.0.1:18500", "secret",
+                                              "glimmer-gsq-rco-chips-iq3_s", 262144, path=p)
+        eq("gui-conn/registered", ok, True)
+        rows = json.loads(p.read_text(encoding="utf-8"))
+        eq("gui-conn/kept-other", [r["id"] for r in rows if r["id"] == "other"], ["other"])
+        ours = [r for r in rows if r["id"] == launcher.GUI_CONNECTION_ID]
+        eq("gui-conn/one-entry", len(ours), 1)
+        eq("gui-conn/url", ours[0]["baseUrl"], "http://127.0.0.1:18500/v1")
+        eq("gui-conn/protocol", ours[0]["protocol"], "openai-chat")
+        eq("gui-conn/model", ours[0]["models"][0]["id"], "glimmer-gsq-rco-chips-iq3_s")
+        eq("gui-conn/context", ours[0]["models"][0]["contextMax"], 262144)
+        before = p.stat().st_mtime_ns
+        ok2 = launcher.register_gui_connection("http://127.0.0.1:18500/v1", "secret",
+                                               "glimmer-gsq-rco-chips-iq3_s", 262144, path=p)
+        eq("gui-conn/idempotent", ok2, True)
+        eq("gui-conn/no-rewrite", p.stat().st_mtime_ns, before)
+        eq("gui-conn/still-two", len(json.loads(p.read_text(encoding="utf-8"))), 2)
+        bad = Path(tmp) / "bad.json"
+        bad.write_text("{not json", encoding="utf-8")
+        eq("gui-conn/bad-refused", launcher.register_gui_connection(
+            "http://127.0.0.1:18500", "secret", "m", path=bad), False)
+        eq("gui-conn/bad-untouched", bad.read_text(encoding="utf-8"), "{not json")
+
+
 def main() -> int:
     for fn in (test_urls, test_matching, test_endpoint_message, test_settings_helpers,
                test_catalog, test_http_parsing, test_sync, test_read_tail, test_profiles,
@@ -2152,7 +2196,8 @@ def main() -> int:
                test_headless_idle_app_host, test_dashboard_picker_watch,
                test_dashboard_load_worker_idle_app_host,
                test_package, test_tray_parking,
-               test_main_model_watch, test_foreign_occupant_gate):
+               test_main_model_watch, test_foreign_occupant_gate,
+               test_gui_connection_registration):
         try:
             fn()
         except Exception as exc:  # a crash is a failure, named
