@@ -1022,6 +1022,26 @@ def test_dashboard() -> None:
             api._PLUGIN_DIR = original_dir
 
 
+def test_dashboard_app_host_port_drift() -> None:
+    """The dashboard must find the app host when 47831 is occupied."""
+    api = load("strata_plugin_api_port_drift_under_test", "dashboard/plugin_api.py")
+    seen = {"port": 0}
+    class FakeApp:
+        @staticmethod
+        def find_host(port):
+            seen["port"] = port
+            return f"http://127.0.0.1:{port}"
+        @staticmethod
+        def app_state(root, timeout=1.5):
+            return {"available": True, "root": root}
+    api._APP_STATE_CACHE = None
+    api._launcher = lambda: types.SimpleNamespace(app_host_ready_port=lambda: 47832)
+    api._app_mod = lambda: FakeApp
+    root, state = api._app_state(fresh=True)
+    eq("dash/app-host-drift-port", seen["port"], 47832)
+    eq("dash/app-host-drift-root", root, "http://127.0.0.1:47832")
+    eq("dash/app-host-drift-state", state.get("available"), True)
+
 def test_dashboard_shared_module_fresh() -> None:
     """A remounted dashboard API reloads shared files from disk, not sys.modules."""
     try:
