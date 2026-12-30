@@ -24,6 +24,7 @@ model, port, profile, label, ...}``. ``status`` "ready" means the engine answere
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -56,34 +57,77 @@ def _get(url: str, timeout: float) -> tuple[int, object]:
         return 200, None
 
 
+_TOKEN_CACHE: dict[str, str] = {}
+_TOKEN_RE = re.compile(r'<meta\s+name="strata-token"\s+content="([^"]+)"')
+
+
+def window_token(root: str, *, refresh: bool = False) -> str:
+    """The host's window token from the served page, or ``""`` when unusable.
+
+    A host started without ``STRATA_WINDOW_TOKEN`` injects its token into the
+    page (``<meta name="strata-token">``); a shell-started (strict) host
+    injects nothing and only its window holds the token, so external callers
+    get ``""`` and POSTs answer ``403 bad-token``. Cached per root.
+    """
+    if not refresh and root in _TOKEN_CACHE:
+        return _TOKEN_CACHE[root]
+    token = ""
+    try:
+        with urllib.request.urlopen(root.rstrip("/") + "/", timeout=3.0) as resp:
+            page = resp.read(65536).decode("utf-8", errors="replace")
+        match = _TOKEN_RE.search(page)
+        if match:
+            token = match.group(1).strip()
+    except Exception:  # health: allow BLE001
+        token = ""
+    _TOKEN_CACHE[root] = token
+    return token
+
+
 def _post(url: str, payload: dict | None, timeout: float) -> tuple[int, object]:
-    data = json.dumps(payload or {}).encode("utf-8")
-    req = urllib.request.Request(
-        url, data=data, method="POST",
-        headers={"Content-Type": "application/json", "Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read()
-    except urllib.error.HTTPError as exc:
+    def _send(headers: dict) -> tuple[int, object]:
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=data, method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json",
+                     **headers})
         try:
-            body = exc.read()
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read()
+            except Exception:  # health: allow BLE001
+                body = b""
+            code = exc.code
+            try:
+                exc.close()
+            except Exception:  # health: allow BLE001
+                pass
+            try:
+                return code, json.loads(body.decode("utf-8", errors="replace"))
+            except Exception:  # health: allow BLE001
+                return code, None
         except Exception:  # health: allow BLE001
-            body = b""
-        code = exc.code
+            return 0, None
         try:
-            exc.close()
+            return 200, json.loads(body.decode("utf-8", errors="replace"))
         except Exception:  # health: allow BLE001
-            pass
-        try:
-            return code, json.loads(body.decode("utf-8", errors="replace"))
-        except Exception:  # health: allow BLE001
-            return code, None
-    except Exception:  # health: allow BLE001
-        return 0, None
-    try:
-        return 200, json.loads(body.decode("utf-8", errors="replace"))
-    except Exception:  # health: allow BLE001
-        return 200, None
+            return 200, None
+
+    root = url.split("/api/", 1)[0]
+    headers: dict = {}
+    token = window_token(root)
+    if token:
+        headers["x-strata-token"] = token
+    code, body = _send(headers)
+    err = body.get("error") if isinstance(body, dict) else None
+    if code == 403 and isinstance(err, dict) and err.get("code") == "bad-token":
+        token = window_token(root, refresh=True)
+        if token:
+            headers["x-strata-token"] = token
+            code, body = _send(headers)
+    return code, body
 
 
 def find_host(port: int = DEFAULT_HOST_PORT) -> str | None:
@@ -148,7 +192,8 @@ def installed_ids(state: dict) -> list[str]:
 
 
 def load_model(root: str, model: str, *, resource_profile: str | None = None,
-               vision: str = "yes", timeout: float = _OPERATION_TIMEOUT) -> tuple[int, object]:
+               vision: str = "yes", timeout: float = _OPERATION_TIMEOUT,
+               restart_host=None) -> tuple[int, object]:
     """``POST /api/native/operations`` kind ``load``: the app loads the model itself.
 
     The app may keep a record with ``status: ready, phase: unloaded`` after its idle
@@ -156,7 +201,12 @@ def load_model(root: str, model: str, *, resource_profile: str | None = None,
     with the same model/placement can take the "already ready" early return and never
     spawn a new engine. Remove ONLY that stale unloaded record through the app's own
     instance-unload route first; then the app's normal load job allocates a fresh instance
-    and the GUI tracks it normally. Never unload an actively resident instance here.
+    and the GUI tracks it normally.
+
+    ``restart_host`` (callable returning a root URL or ``""``) handles a shell-started
+    host answering ``403 bad-token``: the shell's window token is unreachable from
+    outside, so the caller restarts the host non-strict (plugin-owned) and the load
+    is retried once against the new root.
     """
     state = app_state(root, timeout)
     stale = next((i for i in instances_of(state)
@@ -170,8 +220,17 @@ def load_model(root: str, model: str, *, resource_profile: str | None = None,
     args: dict = {"model": model, "vision": vision}
     if resource_profile:
         args["resourceProfile"] = resource_profile
-    return _post(f"{root.rstrip('/')}/api/native/operations",
-                 {"kind": "load", "args": args}, timeout)
+    code, payload = _post(f"{root.rstrip('/')}/api/native/operations",
+                          {"kind": "load", "args": args}, timeout)
+    err = payload.get("error") if isinstance(payload, dict) else None
+    if code == 403 and isinstance(err, dict) and err.get("code") == "bad-token" \
+            and restart_host is not None:
+        new_root = restart_host()
+        if new_root:
+            _TOKEN_CACHE.pop(new_root.rstrip("/"), None)
+            return _post(f"{new_root.rstrip('/')}/api/native/operations",
+                         {"kind": "load", "args": args}, timeout)
+    return code, payload
 
 
 def unload_instance(root: str, instance_id: str,

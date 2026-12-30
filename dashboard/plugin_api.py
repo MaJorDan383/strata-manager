@@ -930,12 +930,36 @@ def _dash_pin(launcher, home, name: str, source: str, *, exists: bool) -> str:
     return name if ok else ""
 
 
-def _app_load_worker(model: str) -> None:
-    """Load through the desktop app: ensure it runs (tray-only), then POST its load job.
+def _restart_app_host(settings: dict) -> str:
+    """Replace a strict (shell-owned) host with a plugin-owned non-strict one.
 
-    The app owns what it loads (``--die-with-pid``), so its GUI always shows the instance
-    and its Unload/Stop buttons work. Phases report through ``/status`` like the engine
-    path's worker; the app's own operation list is the progress source.
+    Only one host can hold the profile's chat store, so the shell must go
+    first; its host dies with it. Returns the new root or ``""``.
+    """
+    launcher = _launcher()
+    launcher.kill_desktop_app()
+    time.sleep(1.0)
+    home = launcher.find_home(str(settings.get("strata_home") or ""))
+    ok, _error = launcher.spawn_host(home, log_path=_PLUGIN_DIR / "_strata_host.log")
+    if not ok:
+        return ""
+    deadline = time.time() + 45.0
+    while time.time() < deadline:
+        root, _state = _app_state(fresh=True)
+        if root:
+            return root
+        time.sleep(0.5)
+    return ""
+
+
+def _app_load_worker(model: str) -> None:
+    """Load through the desktop app: ensure a host runs, then POST its load job.
+
+    The host is started plugin-owned (non-strict, page token reachable) rather
+    than through the shell: the shell's window token lives only in its window,
+    so a shell-started host answers every external POST ``403 bad-token`` and
+    the load never starts. When a host already answers, a ``403 bad-token``
+    restart swaps it for a plugin-owned one and retries once.
     """
     app = _app_mod()
     settings = _settings()
@@ -944,9 +968,9 @@ def _app_load_worker(model: str) -> None:
         app_root, _state = _app_state(fresh=True)
         if not app_root:
             _set_busy(loading=True, phase="starting", target=model, error="", warning="")
-            ok, error = _launcher().spawn_desktop_app(
+            ok, error = _launcher().spawn_host(
                 _launcher().find_home(str(settings.get("strata_home") or "")),
-                log_path=_PLUGIN_DIR / "_strata_app.log")
+                log_path=_PLUGIN_DIR / "_strata_host.log")
             if not ok:
                 _set_busy(loading=False, phase="error", error=error)
                 return
@@ -958,7 +982,7 @@ def _app_load_worker(model: str) -> None:
                 time.sleep(0.5)
             if not app_root:
                 _set_busy(loading=False, phase="error",
-                          error="the Strata app did not become ready within 45s")
+                          error="the Strata app host did not become ready within 45s")
                 return
 
         _set_busy(loading=True, phase="loading", target=model, error="")
@@ -967,7 +991,9 @@ def _app_load_worker(model: str) -> None:
                      for job in (pre_state.get("jobs") or [] if isinstance(pre_state, dict) else [])
                      if isinstance(job, dict)}
         if model:
-            code, payload = app.load_model(app_root, model)
+            code, payload = app.load_model(
+                app_root, model,
+                restart_host=lambda: _restart_app_host(settings))
             if code not in (200, 202):
                 detail = ""
                 if isinstance(payload, dict):

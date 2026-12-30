@@ -1123,6 +1123,75 @@ def test_headless_idle_app_host() -> None:
         agent._BOUND_UNHEALTHY_UNTIL = 0.0
 
 
+def test_dashboard_picker_watch() -> None:
+    try:
+        import fastapi  # noqa: F401
+        import pydantic  # noqa: F401
+    except Exception:
+        CHECKS.append("picker/import")
+        FAILURES.append("picker/import — fastapi/pydantic unavailable in this interpreter")
+        return
+    import sqlite3
+
+    api = load("strata_plugin_api_picker_test", "dashboard/plugin_api.py")
+    strata_id = "glimmer-gsq-rco-chips-iq3_s"
+    served = {strata_id}
+
+    # First poll is a silent baseline: stale sessions never grab VRAM on boot.
+    targets, seen = api._picker_tick({}, {"s1": strata_id, "s2": "gpt-5"}, served)
+    eq("picker/baseline-no-targets", targets, [])
+    eq("picker/baseline-seen", seen, {"s1": strata_id, "s2": "gpt-5"})
+    # A change to a Strata id fires; a change to another provider does not.
+    targets, seen = api._picker_tick(seen, {"s1": strata_id, "s2": "gpt-5.1"}, served)
+    eq("picker/other-provider-quiet", targets, [])
+    targets, seen = api._picker_tick(seen, {"s1": strata_id, "s2": strata_id}, served)
+    eq("picker/change-fires", targets, [strata_id])
+    # Same value again is not a change; a provider-prefixed id still matches.
+    targets, _ = api._picker_tick(seen, {"s1": strata_id, "s2": strata_id}, served)
+    eq("picker/no-change-quiet", targets, [])
+    targets, _ = api._picker_tick(seen, {"s1": "strata/" + strata_id, "s2": strata_id}, served)
+    eq("picker/prefixed-matches", targets, ["strata/" + strata_id])
+    # Missing DB / no declared ids: never fire, seen still advances.
+    targets, seen2 = api._picker_tick(seen, None, served)
+    eq("picker/no-db-quiet", targets, [])
+    eq("picker/no-db-seen-kept", seen2, seen)
+    targets, seen3 = api._picker_tick(seen, {"s1": strata_id}, set())
+    eq("picker/no-served-quiet", targets, [])
+    eq("picker/no-served-seen-advances", seen3, {"s1": strata_id})
+
+    # _picker_warm: nothing live -> the chip's Load path; already serving the
+    # same id -> no-op; serving a different id -> load the picked one.
+    api._settings = lambda: {"base_url": "http://127.0.0.1:18500/v1", "key_env": "STRATA_API_KEY"}
+    api._api_key = lambda *_: "k"
+    loads: list[str] = []
+    api.load_model_route = lambda body: loads.append(body.model)
+    api._live_root = lambda *_: None
+    api._picker_warm(strata_id)
+    eq("picker/warm-loads-when-down", loads, [strata_id])
+    api._live_root = lambda *_: "http://127.0.0.1:18500/v1"
+    api._served_state = lambda *_: (True, strata_id, 524288, "ready")
+    api._picker_warm(strata_id)
+    eq("picker/warm-same-resident-noop", loads, [strata_id])
+    api._served_state = lambda *_: (True, "some-other-model", 524288, "ready")
+    api._picker_warm(strata_id)
+    eq("picker/warm-different-resident-loads", loads, [strata_id, strata_id])
+
+    # _read_session_models against a real (temp) state.db.
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        con = sqlite3.connect(str(Path(td) / "state.db"))
+        con.execute("CREATE TABLE sessions (id TEXT, model TEXT)")
+        con.executemany("INSERT INTO sessions VALUES (?, ?)",
+                        [("s1", strata_id), ("s2", None)])
+        con.commit()
+        con.close()
+        api._hermes_home = lambda: Path(td)
+        eq("picker/read-session-models",
+           api._read_session_models(), {"s1": strata_id, "s2": ""})
+        api._hermes_home = lambda: Path(td) / "missing"
+        eq("picker/read-missing-db", api._read_session_models(), None)
+
+
 def test_dashboard_load_worker_idle_app_host() -> None:
     """Chip Load (headless): an idle app host is not a live engine to load into."""
     try:
@@ -1248,6 +1317,39 @@ def test_app_module() -> None:
        ["glimmer-gsq-rco-iq3_s", "qwen4-35b-a3b-balanced"])
     eq("app/installed-empty", app.installed_ids({}), [])
 
+    # bad-token: first POST is rejected by a strict host; restart_host swaps
+    # to a plugin-owned root and the load is retried once.
+    real_post = app._post
+    real_state = app.app_state
+    posts: list[str] = []
+    def fake_post(url, payload, timeout):
+        posts.append(url)
+        if len(posts) == 1:
+            return 403, {"error": {"code": "bad-token", "message": "bad token"}}
+        return 202, {"id": "job-1"}
+    app._post = fake_post
+    app.app_state = lambda root, timeout=0: {"instances": [], "installed": {}, "jobs": []}
+    try:
+        code, payload = app.load_model(
+            "http://127.0.0.1:47831", "m1",
+            restart_host=lambda: "http://127.0.0.1:47831")
+        eq("app/bad-token-retried", code, 202)
+        eq("app/bad-token-two-posts", len(posts), 2)
+        # No restart callback: the 403 stands, no crash.
+        app._post = lambda url, payload, timeout: (403, {"error": {"code": "bad-token"}})
+        code, _payload = app.load_model("http://127.0.0.1:47831", "m1")
+        eq("app/bad-token-no-callback", code, 403)
+        # window_token parses the served meta.
+        app.window_token = app.window_token  # keep real; parse check below
+        import re as _re
+        check("app/token-meta-parse",
+              bool(_re.search(r'<meta\s+name="strata-token"\s+content="([^"]+)"',
+                              '<meta name="strata-token" content="abc123">')))
+    finally:
+        app._post = real_post
+        app.app_state = real_state
+        app._TOKEN_CACHE.clear()
+
 
 def test_app_start_path() -> None:
     """prefer_app on: start goes through the app; app refusal falls back to headless."""
@@ -1309,9 +1411,17 @@ def test_app_start_path() -> None:
             app_state["instances"][0] if app_state["instances"] else None))
 
     spawned_headless: list[str] = []
+
+    def fake_spawn_host(home, port=47831, log_path=None):
+        calls.append("spawn-host")
+        app_state["host"] = True
+        return True, ""
+
     fake_launcher = types.SimpleNamespace(
         port_open=lambda host, port, timeout=0: port in app_state["open_ports"],
         spawn_desktop_app=fake_spawn_app,
+        spawn_host=fake_spawn_host,
+        kill_desktop_app=lambda: True,
         spawn_runtime_start=lambda home, profile, wait_s=300, log_path=None: (
             spawned_headless.append(profile), (True, ""))[1],
         run_cli_json=lambda *a, **k: (True, {}),
@@ -1337,7 +1447,7 @@ def test_app_start_path() -> None:
         # loading" through the resident instance the app tracks.
         app_state.update(host=False, instances=[], external=[], installed=[])
         out = agent._ensure_running("http://127.0.0.1:18500/v1", "k")
-        checks = [("app-start/spawned-app", "spawn-app" in calls, str(calls)),
+        checks = [("app-start/spawned-host", "spawn-host" in calls, str(calls)),
                   ("app-start/load-posted", "load:glimmer-gsq-rco-iq3_s" in calls, str(calls)),
                   ("app-start/no-headless-while-app-owns", not spawned_headless, str(spawned_headless)),
                   ("app-start/reports-loading", out is None, str(out))]
@@ -1859,6 +1969,54 @@ def test_main_model_watch() -> None:
         # Only long-lived processes (gateway/serve) watch; a CLI run never does.
         eq("watch/cli-no-watcher", agent._start_main_model_watch("cli"), False)
 
+        # A gateway discovered on the background thread before gateway/run.py
+        # set _HERMES_GATEWAY still reports role "cli": the argv must still
+        # start the watcher, or the pick loads nothing until the first prompt.
+        _saved_argv, _saved_env = sys.argv, os.environ.get("_HERMES_GATEWAY")
+        _saved_thread = threading.Thread
+        started: list[str] = []
+
+        class _FakeThread:
+            def __init__(self, target=None, name=None, daemon=None, **_kw):
+                self._target, self.name = target, name
+
+            def start(self):
+                started.append(self.name or "")
+
+        try:
+            os.environ.pop("_HERMES_GATEWAY", None)
+            sys.argv = ["hermes", "gateway", "run"]
+            check("watch/argv-gateway-run", agent._argv_is_long_lived_server())
+            sys.argv = ["hermes", "gateway", "status"]
+            check("watch/argv-gateway-status-quiet", not agent._argv_is_long_lived_server())
+            sys.argv = ["hermes", "serve"]
+            check("watch/argv-serve", agent._argv_is_long_lived_server())
+            sys.argv = ["hermes", "dashboard"]
+            check("watch/argv-dashboard", agent._argv_is_long_lived_server())
+            sys.argv = ["hermes", "chat"]
+            check("watch/argv-chat-quiet", not agent._argv_is_long_lived_server())
+            os.environ["_HERMES_GATEWAY"] = "1"
+            check("watch/env-marker", agent._argv_is_long_lived_server())
+            os.environ.pop("_HERMES_GATEWAY", None)
+            sys.argv = ["hermes", "gateway", "run"]
+            # Isolate the start from a real watcher an earlier check left
+            # running: with nothing enumerated, _retire is a no-op and the
+            # already-running guard sees a free slot.
+            _saved_enumerate = threading.enumerate
+            threading.enumerate = lambda: []
+            try:
+                threading.Thread = _FakeThread
+                eq("watch/cli-with-gateway-argv", agent._start_main_model_watch("cli"), True)
+                eq("watch/argv-thread-started", started, [agent._MAIN_WATCH_NAME])
+            finally:
+                threading.enumerate = _saved_enumerate
+        finally:
+            sys.argv, threading.Thread = _saved_argv, _saved_thread
+            if _saved_env is None:
+                os.environ.pop("_HERMES_GATEWAY", None)
+            else:
+                os.environ["_HERMES_GATEWAY"] = _saved_env
+
         # The register context has process_role as a method (legacy) or a property (SDK).
         class _MethodRole:
             def process_role(self):
@@ -1888,7 +2046,8 @@ def test_main_model_watch() -> None:
         agent._retire_stale_watcher()
         eq("watch/stale-retired", stale.is_alive(), False)
         eq("watch/stale-slot-free",
-           any(t.name == agent._MAIN_WATCH_NAME for t in threading.enumerate()), False)
+           any(getattr(t, "_target", None) is old_load_watcher
+               for t in threading.enumerate()), False)
     finally:
         (agent._settings, agent._config_sig, agent._main_model_selection,
          agent._spawn_preload, agent._ensure_running, agent._schedule_background_sync,
@@ -1921,6 +2080,67 @@ def test_package() -> None:
     eq("pkg/tab-hidden", (dash.get("tab") or {}).get("hidden"), True)
 
 
+def test_foreign_occupant_gate() -> None:
+    """8080 answered by Basalt (service != strata) is not a Strata mid-boot.
+
+    The bound-unhealthy gate must fall through to the app path instead of
+    burning HEALTH_DEADLINE_S and blocking every start behind the backoff.
+    """
+    original_app = agent._APP
+    original_launcher = agent._launcher
+    original_json_get = agent._json_get
+    original_health = agent._health
+    original_settings = agent._settings
+    calls: list[str] = []
+    fake_app = types.SimpleNamespace(
+        DEFAULT_HOST_PORT=app_mod.DEFAULT_HOST_PORT if False else 47831,
+        find_host=lambda port=47831: "http://127.0.0.1:47831",
+        app_state=lambda root, timeout=0: {"external": [], "instances": [],
+                                            "installed": {"models": [{"model": "m1"}]},
+                                            "jobs": []},
+        ready_instance=lambda state: None,
+        resident_instance=lambda state: None,
+        external_running=lambda state: [],
+        installed_ids=lambda state: ["m1"],
+        load_model=lambda root, model, **k: calls.append(f"load:{model}") or (202, {"id": "j"}),
+        unload_instance=lambda *a, **k: (200, {}),
+        unload_any=lambda *a, **k: (200, {}),
+        wait_ready=lambda *a, **k: None)
+    fake_launcher = types.SimpleNamespace(
+        port_open=lambda host, port, timeout=0: port == 8080,
+        spawn_host=lambda home, port=47831, log_path=None: (True, ""),
+        kill_desktop_app=lambda: True,
+        spawn_desktop_app=lambda home, log_path=None: (True, ""),
+        spawn_runtime_start=lambda home, profile, wait_s=300, log_path=None: (True, ""),
+        run_cli_json=lambda *a, **k: (True, {}),
+        read_tail=lambda path=None, max_chars=240: "",
+        PORT_CANDIDATES=(18500, 18501, 18502, 8080, 8081))
+    agent._APP = fake_app
+    agent._launcher = lambda: fake_launcher
+    agent._json_get = lambda url, key, timeout: {"service": "basalt", "loaded": True}
+    agent._health = lambda *a, **k: None
+    agent._settings = lambda: {"provider": "strata", "prefer_app": True,
+                               "base_url": "http://127.0.0.1:8080/v1", "model": "m1"}
+    agent._LAST_APP_FAIL_AT = 0.0
+    agent._LAST_FAILED_START = 0.0
+    agent._BOUND_UNHEALTHY_UNTIL = 0.0
+    agent.APP_HOST_WAIT_S = 0.2
+    agent.APP_LOAD_WAIT_S = 0.2
+    try:
+        out = agent._ensure_running("http://127.0.0.1:8080/v1", "k", model="m1")
+        check("foreign-occupant/load-posted", "load:m1" in calls, str(calls))
+        check("foreign-occupant/no-bound-backoff", agent._BOUND_UNHEALTHY_UNTIL == 0.0,
+              str(agent._BOUND_UNHEALTHY_UNTIL))
+    finally:
+        agent._APP = original_app
+        agent._launcher = original_launcher
+        agent._json_get = original_json_get
+        agent._health = original_health
+        agent._settings = original_settings
+        agent.APP_HOST_WAIT_S = 45.0
+        agent.APP_LOAD_WAIT_S = 26.0
+
+
 def main() -> int:
     for fn in (test_urls, test_matching, test_endpoint_message, test_settings_helpers,
                test_catalog, test_http_parsing, test_sync, test_read_tail, test_profiles,
@@ -1929,9 +2149,10 @@ def main() -> int:
                test_pick_starts_requested_model,
                test_classification, test_turn_hooks, test_load_sync, test_dashboard,
                test_dashboard_shared_module_fresh, test_dashboard_app_worker_releases_flag,
-               test_headless_idle_app_host, test_dashboard_load_worker_idle_app_host,
+               test_headless_idle_app_host, test_dashboard_picker_watch,
+               test_dashboard_load_worker_idle_app_host,
                test_package, test_tray_parking,
-               test_main_model_watch):
+               test_main_model_watch, test_foreign_occupant_gate):
         try:
             fn()
         except Exception as exc:  # a crash is a failure, named

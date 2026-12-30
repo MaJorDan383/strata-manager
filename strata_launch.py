@@ -568,6 +568,81 @@ def spawn_desktop_app(home: Path | None, log_path: Path | None = None) -> tuple[
                 pass
 
 
+def host_paths(home: Path | None) -> tuple[Path | None, Path | None, Path | None]:
+    """``(node.exe, host/server/index.mjs, host/dist)`` for the bundled App Host."""
+    if home is None:
+        return None, None, None
+    node = home / "node" / "node.exe"
+    entry = home / "host" / "server" / "index.mjs"
+    dist = home / "host" / "dist"
+    return (node if node.is_file() else None,
+            entry if entry.is_file() else None,
+            dist if dist.is_dir() else None)
+
+
+def spawn_host(home: Path | None, port: int = APP_HOST_PORT,
+               log_path: Path | None = None) -> tuple[bool, str]:
+    """Start the App Host directly, without the shell's window token.
+
+    The shell starts the host with ``STRATA_WINDOW_TOKEN`` set (strict mode):
+    every non-GET then needs ``x-strata-token``, and the only copy lives inside
+    the window's JS -- no external caller can ever POST a load. Started here,
+    with no window token, the host injects its token into the served page
+    (``<meta name="strata-token">``) and accepts plain loopback POSTs. A shell
+    started afterwards attaches to this host (its own host exits 0 on
+    ``EADDRINUSE``), so the GUI and the plugin share one host either way.
+    """
+    node, entry, dist = host_paths(home)
+    if node is None or entry is None or dist is None:
+        return False, "bundled App Host not found under %s" % home
+    env = cli_env()
+    env["STRATA_PORT"] = str(int(port))
+    env["STRATA_PACKAGED"] = "1"
+    env["STRATA_BIND"] = "127.0.0.1"
+    for name in ("STRATA_WINDOW_TOKEN", "STRATA_SHUTDOWN_TOKEN"):
+        env.pop(name, None)
+    handle = None
+    try:
+        if log_path is not None:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                handle = open(log_path, "ab")
+            except OSError:
+                handle = None
+        subprocess.Popen(
+            [str(node), str(entry), "--dist", str(dist)],
+            stdin=subprocess.DEVNULL,
+            stdout=handle if handle is not None else subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if handle is not None else subprocess.DEVNULL,
+            close_fds=True,
+            cwd=str(home),
+            env=env,
+            **hidden_popen_kwargs(),
+        )
+        return True, ""
+    except Exception as exc:  # health: allow BLE001
+        return False, ("%s: %s" % (type(exc).__name__, exc))[:300]
+    finally:
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:  # health: allow BLE001
+                pass
+
+
+def kill_desktop_app() -> bool:
+    """End every ``strata-desktop.exe`` (its host child goes with it)."""
+    if os.name != "nt":
+        return False
+    try:
+        subprocess.run(["taskkill", "/F", "/IM", "strata-desktop.exe"],
+                       capture_output=True, timeout=10.0,
+                       stdin=subprocess.DEVNULL, **hidden_popen_kwargs())
+        return True
+    except Exception:  # health: allow BLE001
+        return False
+
+
 def desktop_data_dir(env: dict | None = None) -> Path:
     """The desktop app's data folder -- where it reads ``shell-prefs.json`` at start.
 

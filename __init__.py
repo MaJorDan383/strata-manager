@@ -182,6 +182,7 @@ _OVERRIDE_NAME = "_settings_override.json"
 _START_LOG_NAME = "_strata_start.log"
 # The desktop app's stdout/stderr when the plugin launches it (a crashed host says why).
 _APP_LOG_NAME = "_strata_app.log"
+_HOST_LOG_NAME = "_strata_host.log"
 
 
 # ─────────────────────────── shared modules, by path ───────────────────────────
@@ -1015,6 +1016,27 @@ def _instance_model_matches(inst: object, model: str) -> bool:
     return not ids or want in ids
 
 
+def _restart_app_host() -> str:
+    """Replace a strict (shell-owned) host with a plugin-owned non-strict one.
+
+    Only one host can hold the profile's chat store, so the shell must go
+    first; its host dies with it. Returns the new root or ``""``.
+    """
+    launcher = _launcher()
+    launcher.kill_desktop_app()
+    time.sleep(1.0)
+    ok, _error = launcher.spawn_host(_strata_home(), log_path=_PLUGIN_DIR / _HOST_LOG_NAME)
+    if not ok:
+        return ""
+    deadline = time.monotonic() + APP_HOST_WAIT_S
+    while time.monotonic() < deadline:
+        root = _app_host()
+        if root is not None:
+            return root
+        time.sleep(0.5)
+    return ""
+
+
 def _start_via_app(home: Path | None, model: str) -> bool:
     """Make the desktop app load ``model``, returning False when the app cannot.
 
@@ -1038,9 +1060,13 @@ def _start_via_app(home: Path | None, model: str) -> bool:
     _APP_REFUSED_UNINSTALLED = False
     root = _app_host()
     if root is None:
-        ok, error = _launcher().spawn_desktop_app(home, log_path=_PLUGIN_DIR / _APP_LOG_NAME)
+        # Start the host plugin-owned (non-strict): a shell-started host answers
+        # every external POST ``403 bad-token`` (its window token is unreachable),
+        # so loads never start. The shell is not spawned here -- it owns its own
+        # host and would crash on the profile's chat-store lock.
+        ok, error = _launcher().spawn_host(home, log_path=_PLUGIN_DIR / _HOST_LOG_NAME)
         if not ok:
-            logger.warning("strata-lifecycle: could not launch the Strata app: %s", error)
+            logger.warning("strata-lifecycle: could not launch the Strata app host: %s", error)
             return False
         deadline = time.monotonic() + APP_HOST_WAIT_S
         while time.monotonic() < deadline:
@@ -1097,7 +1123,7 @@ def _start_via_app(home: Path | None, model: str) -> bool:
         logger.warning("strata-lifecycle: %s is not installed in Strata; refusing to submit a load job", model)
         _APP_REFUSED_UNINSTALLED = True
         return False
-    code, payload = app.load_model(root, model)
+    code, payload = app.load_model(root, model, restart_host=_restart_app_host)
     if code not in (200, 202):
         logger.warning("strata-lifecycle: the app refused the load job (HTTP %s: %s)",
                        code or "no answer", payload)
@@ -1223,25 +1249,34 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     # engine the runtime start would use.
     if idle_app_root is None and not stale_model and port != APP_HOST_PORT \
             and launcher.port_open(host, port):
-        now = time.monotonic()
-        if now < _BOUND_UNHEALTHY_UNTIL:
-            logger.debug("strata-lifecycle: %s:%s was recently unhealthy; not waiting again",
-                         host, port)
+        # A foreign server answering /health with a different ``service`` (Basalt
+        # on 8080) is not a Strata mid-boot: waiting for it burns the hook and
+        # then blocks every start behind the backoff. Fall through and start.
+        health = _json_get(f"{_api_root(base_url)}/health", key, PROBE_TIMEOUT_S)
+        if isinstance(health, dict) and health.get("service") \
+                and str(health.get("service")) != "strata":
+            logger.debug("strata-lifecycle: %s:%s answers as %s, not Strata; starting anyway",
+                         host, port, health.get("service"))
+        else:
+            now = time.monotonic()
+            if now < _BOUND_UNHEALTHY_UNTIL:
+                logger.debug("strata-lifecycle: %s:%s was recently unhealthy; not waiting again",
+                             host, port)
+                return None
+            found = _wait_health(base_url, key, HEALTH_DEADLINE_S, model=model)
+            if found:
+                with _STATE_LOCK:
+                    _LAST_FAILED_START = 0.0
+                    _LAST_APP_FAIL_AT = 0.0
+                _BOUND_UNHEALTHY_UNTIL = 0.0
+                _LAST_START_ERROR = ""
+                _publish_runtime(server_up=True, last_start_error="")
+                logger.info("strata-lifecycle: Strata finished starting on %s", found)
+                return _adopt_endpoint(found, provider)
+            _BOUND_UNHEALTHY_UNTIL = time.monotonic() + BOUND_UNHEALTHY_BACKOFF_S
+            logger.warning("strata-lifecycle: %s:%s is bound but never became healthy; not "
+                           "starting a duplicate", host, port)
             return None
-        found = _wait_health(base_url, key, HEALTH_DEADLINE_S, model=model)
-        if found:
-            with _STATE_LOCK:
-                _LAST_FAILED_START = 0.0
-                _LAST_APP_FAIL_AT = 0.0
-            _BOUND_UNHEALTHY_UNTIL = 0.0
-            _LAST_START_ERROR = ""
-            _publish_runtime(server_up=True, last_start_error="")
-            logger.info("strata-lifecycle: Strata finished starting on %s", found)
-            return _adopt_endpoint(found, provider)
-        _BOUND_UNHEALTHY_UNTIL = time.monotonic() + BOUND_UNHEALTHY_BACKOFF_S
-        logger.warning("strata-lifecycle: %s:%s is bound but never became healthy; not "
-                       "starting a duplicate", host, port)
-        return None
 
     home = _strata_home()
     profile = _discover_profile(home, model=model)
@@ -2152,14 +2187,42 @@ def _retire_stale_watcher() -> None:
                            "finishing a call; starting the new watcher alongside it")
 
 
+def _argv_is_long_lived_server() -> bool:
+    """True when this process was launched as a long-lived server.
+
+    ``hermes gateway run`` discovers plugins on a background thread before
+    ``gateway/run.py`` sets ``_HERMES_GATEWAY`` (and publishes the message
+    injector), so ``process_role()`` still reports ``cli`` at register time
+    and a role-only gate never starts the watcher in the gateway -- the
+    pick then loads nothing until the first prompt. The argv and the marker
+    (once set) do not depend on import order.
+    """
+    if os.environ.get("_HERMES_GATEWAY") == "1":
+        return True
+    try:
+        argv = [str(a) for a in sys.argv[1:]]
+    except Exception:  # health: allow BLE001
+        return False
+    for i, token in enumerate(argv):
+        if token == "gateway" and i + 1 < len(argv) and argv[i + 1] == "run":
+            return True
+        if token in ("serve", "dashboard"):
+            return True
+    return False
+
+
 def _start_main_model_watch(role: str) -> bool:
     """Start the config watcher, for long-lived Hermes processes only.
 
-    ``gateway`` / ``serve`` are where a main-model pick lands and the processes that stay
-    up; a one-shot CLI run must not install a watcher. A reload in the same process
-    retires the previous load's watcher first, so the new one runs the code just loaded.
+    ``gateway`` / ``serve`` are where a main-model pick lands and the processes
+    that stay up; a one-shot CLI run must not install a watcher. The argv/env
+    fallback covers a gateway whose plugins were discovered before its
+    ``_HERMES_GATEWAY`` marker was set (see ``_argv_is_long_lived_server``).
+    A reload in the same process retires the previous load's watcher first,
+    so the new one runs the code just loaded.
     """
-    if role not in ("gateway", "serve"):
+    if role not in ("gateway", "serve") and not _argv_is_long_lived_server():
+        logger.debug("strata-lifecycle: main-model watcher skipped (role %s)", role)
         return False
     _retire_stale_watcher()
     if any(t.name == _MAIN_WATCH_NAME and t.is_alive()
