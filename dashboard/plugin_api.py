@@ -135,7 +135,10 @@ def _app_state(fresh: bool = False) -> tuple[str, dict]:
     if not fresh and _APP_STATE_CACHE is not None and (now - _APP_STATE_CACHE[0]) < _APP_STATE_TTL:
         return _APP_STATE_CACHE[1], _APP_STATE_CACHE[2]
     app = _app_mod()
-    root = app.find_host(_APP_HOST_PORT)
+    # The desktop shell moves its host to the next free port when 47831 is occupied.
+    # Use the shared readiness scan so the dashboard sees the same host as the agent half.
+    port = _launcher().app_host_ready_port()
+    root = app.find_host(port) if port else None
     state = app.app_state(root, _PROBE_TIMEOUT) if root else {}
     _APP_STATE_CACHE = (now, root or "", state if isinstance(state, dict) else {})
     return _APP_STATE_CACHE[1], _APP_STATE_CACHE[2]
