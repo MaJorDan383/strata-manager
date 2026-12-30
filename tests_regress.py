@@ -1065,6 +1065,114 @@ def test_dashboard_shared_module_fresh() -> None:
             api._PLUGIN_DIR = original_dir
 
 
+def test_headless_idle_app_host() -> None:
+    """Headless default: an open-but-idle app host (47831) must not block the start.
+
+    With `prefer_app` off, the app host being up with no instance is the normal
+    state (user opened the app, or it is tray-resident). The bound-but-unhealthy
+    gate used to wait on it and return None, so `runtime start` never ran.
+    """
+    original_launcher = agent._launcher
+    original_settings = agent._settings
+    original_health = agent._health
+    original_profile = agent._discover_profile
+    original_app = agent._APP
+    spawned: list[str] = []
+    state: dict = {"ports": {47831}, "healthy": set()}
+
+    def spawn(home, profile, wait_s=300, log_path=None):
+        spawned.append(profile)
+        state["ports"].add(8080)
+        state["healthy"].add(8080)
+        return True, ""
+
+    fake_launcher = types.SimpleNamespace(
+        port_open=lambda host, port, timeout=0: port in state["ports"],
+        spawn_runtime_start=spawn,
+        read_tail=lambda path=None, max_chars=240: "",
+        PORT_CANDIDATES=(18500, 18501, 18502, 8080, 8081))
+    agent._launcher = lambda: fake_launcher
+    agent._strata_home = lambda: Path("C:/fake/Strata")
+    agent._discover_profile = lambda home=None, model="": "hermes"
+    agent._settings = lambda: {"provider": "strata", "prefer_app": False,
+                               "base_url": "http://127.0.0.1:47831/v1"}
+    agent._APP = types.SimpleNamespace(
+        find_host=lambda port=47831: "http://127.0.0.1:47831",
+        app_state=lambda root, timeout=0: {"instances": []},
+        ready_instance=lambda s: None,
+        resident_instance=lambda s: None)
+    agent._health = lambda base_url, key, timeout=0: (
+        {"service": "strata", "loaded": True, "model": "test-model"}
+        if any(f":{p}" in base_url for p in state["healthy"]) else None)
+    agent.HEALTH_DEADLINE_S = 0.5
+    agent.START_BACKOFF_S = 0.0
+    agent._LAST_FAILED_START = 0.0
+    agent._BOUND_UNHEALTHY_UNTIL = 0.0
+    try:
+        out = agent._ensure_running("http://127.0.0.1:47831/v1", "k")
+        eq("headless-idle-app/spawns", spawned, ["hermes"])
+        eq("headless-idle-app/follows-engine", out, "http://127.0.0.1:8080/v1")
+        eq("headless-idle-app/no-bound-backoff", agent._BOUND_UNHEALTHY_UNTIL, 0.0)
+    finally:
+        agent._launcher, agent._settings, agent._health = (
+            original_launcher, original_settings, original_health)
+        agent._discover_profile, agent._APP = original_profile, original_app
+        agent.HEALTH_DEADLINE_S = 14.0
+        agent.START_BACKOFF_S = 120.0
+        agent._LAST_FAILED_START = 0.0
+        agent._BOUND_UNHEALTHY_UNTIL = 0.0
+
+
+def test_dashboard_load_worker_idle_app_host() -> None:
+    """Chip Load (headless): an idle app host is not a live engine to load into."""
+    try:
+        import fastapi  # noqa: F401
+        import pydantic  # noqa: F401
+    except Exception:
+        CHECKS.append("dash/load-worker-idle-app")
+        FAILURES.append("dash/load-worker-idle-app — fastapi/pydantic unavailable")
+        return
+    api = load("strata_plugin_api_idle_app_under_test", "dashboard/plugin_api.py")
+    spawned: list[str] = []
+    live_calls = [0]
+
+    class FakeApp:
+        @staticmethod
+        def app_state(root, timeout=1.5):
+            return {"instances": []}
+        @staticmethod
+        def ready_instance(state):
+            return None
+        @staticmethod
+        def resident_instance(state):
+            return None
+
+    def fake_live_root(root, key):
+        live_calls[0] += 1
+        return "http://127.0.0.1:47831" if live_calls[0] == 1 else "http://127.0.0.1:8080"
+
+    api._settings = lambda: {"provider": "strata", "prefer_app": False,
+                             "base_url": "http://127.0.0.1:47831/v1", "key_env": "K",
+                             "autostart": True, "sync_models": True,
+                             "unload_on_switch": True, "profile": "", "strata_home": ""}
+    api._live_root = fake_live_root
+    api._app_mod = lambda: FakeApp
+    api._dashboard_profile = lambda home, settings: "hermes"
+    api._launcher = lambda: types.SimpleNamespace(
+        find_home=lambda explicit="": Path("C:/fake/Strata"),
+        spawn_runtime_start=lambda home, profile, log_path=None: (
+            spawned.append(profile), (True, ""))[1])
+    api._post_json = lambda *a, **k: (200, {})
+    api._served_state = lambda root, key: (True, "m", 262144, {})
+    api._WORKER_IN_FLIGHT = False
+    api._BUSY.update({"loading": False, "phase": "", "target": "", "error": "",
+                      "since": 0.0, "warning": ""})
+    api._load_worker("http://127.0.0.1:47831", "k", "m", True)
+    eq("dash/load-worker-idle-app/spawns-headless", spawned, ["hermes"])
+    eq("dash/load-worker-idle-app/done", api._BUSY["phase"], "done")
+    eq("dash/load-worker-idle-app/target", api._BUSY["target"], "m")
+
+
 # ── app module (strata_app.py) ────────────────────────────────────────────────
 
 
@@ -1821,6 +1929,7 @@ def main() -> int:
                test_pick_starts_requested_model,
                test_classification, test_turn_hooks, test_load_sync, test_dashboard,
                test_dashboard_shared_module_fresh, test_dashboard_app_worker_releases_flag,
+               test_headless_idle_app_host, test_dashboard_load_worker_idle_app_host,
                test_package, test_tray_parking,
                test_main_model_watch):
         try:

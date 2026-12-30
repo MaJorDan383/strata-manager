@@ -212,7 +212,9 @@ def _settings() -> dict:
         return dict(_SETTINGS_CACHE)
     out = {"provider": "strata", "base_url": _DEFAULT_BASE_URL, "key_env": _DEFAULT_KEY_ENV,
            "autostart": True, "sync_models": True, "unload_on_switch": True,
-           "prefer_app": True, "profile": "", "provision_profile": "hermes",
+           # Headless first (see the agent half): no app spawned on load; the app sees
+           # the loaded model via its `external` scan when opened later.
+           "prefer_app": False, "profile": "", "provision_profile": "hermes",
            "strata_home": ""}
     cfg = _load_config()
     entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
@@ -762,7 +764,7 @@ def status() -> dict:
         "app_owned": bool(app_pid),
         "can_unload": bool(up and loaded),
         "unload_on_switch": bool(settings["unload_on_switch"]),
-        "prefer_app": _as_bool(settings.get("prefer_app"), True),
+        "prefer_app": _as_bool(settings.get("prefer_app"), False),
         "default_model": default_model,
         "configured_model": configured_model,
         "default_stale": default_stale,
@@ -1011,6 +1013,16 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
     try:
         settings = _settings()
         live = _live_root(root, key)
+        # `_live_root` falls back to the first healthy root, and an idle app host
+        # (47831, no ready/resident instance) counts as one -- but it is not an
+        # engine: headless start must still run, or the worker would POST /v1/load
+        # to the app gateway and wait for a model nobody started. Only an app host
+        # actually owning an instance is already serving for this worker.
+        if live and _url_port(urllib.parse.urlparse(live), 0) == _APP_HOST_PORT:
+            app = _app_mod()
+            state = app.app_state(live.rstrip("/"), _PROBE_TIMEOUT)
+            if app.ready_instance(state) is None and app.resident_instance(state) is None:
+                live = None
         if not live:
             if not allow_start:
                 _set_busy(loading=False, phase="error", error="backend is not running")
@@ -1095,10 +1107,12 @@ def load_model_route(payload: _LoadBody | None = None) -> Any:
         _set_busy(loading=True, phase="starting", target=model, error="", warning="",
                   since=time.time())
 
-        # App-first: with prefer_app (default) the desktop app loads the model, so its GUI
-        # always knows the instance. The app's own exe must exist for this to be possible.
+        # Headless first: with prefer_app off (default) `runtime start` loads the model
+        # and no app is spawned; the app reports it under `external` when opened later.
+        # With prefer_app on the desktop app loads the model, so its GUI always knows
+        # the instance. The app's own exe must exist for this to be possible.
         app_root, _state = _app_state()
-        use_app = _as_bool(settings.get("prefer_app"), True) and (
+        use_app = _as_bool(settings.get("prefer_app"), False) and (
             bool(app_root) or _launcher().desktop_app_exe(
                 _launcher().find_home(str(settings.get("strata_home") or ""))) is not None)
         target_worker = _app_load_worker if use_app else _load_worker
@@ -1140,7 +1154,7 @@ def settings_write(payload: dict) -> Any:
             current = _read_json_file(path)
             written = {}
             for key in keys:
-                written[key] = _as_bool(payload[key], current.get(key, True))
+                written[key] = _as_bool(payload[key], current.get(key, key != "prefer_app"))
                 current[key] = written[key]
             _write_json_atomic(path, current)
         global _SETTINGS_CACHE, _SETTINGS_AT

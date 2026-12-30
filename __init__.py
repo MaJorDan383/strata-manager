@@ -319,10 +319,12 @@ def _read_settings() -> dict:
         "autostart": True,
         "sync_models": True,
         "unload_on_switch": True,
-        # Start the model THROUGH the desktop app (minimized, tray-resident) when the app
-        # can: its GUI then always knows the instance, and its Unload/Stop buttons work.
-        # False keeps the old headless `runtime start` path (model without the app).
-        "prefer_app": True,
+        # Headless first: `strata runtime start` for the saved profile, no app spawned.
+        # The runtime writes Strata's own runtime/procs records, so when the desktop app
+        # is opened later its `strata_status` scan reports the loaded model under
+        # `external` (`/api/native`). True starts the model THROUGH the desktop app
+        # instead (minimized, tray-resident; its GUI then owns the instance).
+        "prefer_app": False,
         "profile": "",
         "provision_profile": DEFAULT_PROVISION_PROFILE,
         "strata_home": "",
@@ -1149,10 +1151,14 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     ``runtime start`` serves whatever port the run config names (8080 for a CLI-installed
     model). In that case the provider row is repointed so the next turn goes straight there.
 
-    With ``prefer_app`` (the default) the start goes THROUGH the desktop app first
-    (``_start_via_app``): the app loads the model itself, parked in the tray so its GUI
-    always shows the instance. The headless ``runtime start`` remains the fallback
-    (app missing, host API dead, app refused) and the only path when ``prefer_app`` is off.
+    With ``prefer_app`` off (the default) the start is headless: ``strata runtime
+    start`` for the discovered profile, no desktop app spawned. The runtime's own
+    records make the loaded model visible to the Strata app when it is opened later
+    (its ``strata_status`` scan -> ``/api/native`` ``external``). With ``prefer_app``
+    on, the start goes THROUGH the desktop app first (``_start_via_app``): the app
+    loads the model itself, parked in the tray so its GUI always shows the instance.
+    The headless ``runtime start`` remains the fallback (app missing, host API dead,
+    app refused) and the only path when ``prefer_app`` is off.
     """
     global _LAST_FAILED_START, _START_IN_FLIGHT, _LAST_START_ERROR, _LAST_START_AT
     global _BOUND_UNHEALTHY_UNTIL, _LAST_APP_FAIL_AT, _APP_REFUSED_UNINSTALLED
@@ -1183,7 +1189,7 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
             if not _instance_model_matches(inst, model):
                 stale_model = served
                 logger.info("strata-lifecycle: the app serves %s, not the selected %s; "
-                            "asking it to load %s", served, model, model)
+                            "starting %s instead", served, model, model)
         else:
             health = _health(_api_root(found), "", timeout=1.0) or {}
             served = str(health.get("model") or "").strip()
@@ -1191,7 +1197,7 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
                     and served.lower() != model.strip().lower()):
                 stale_model = served
                 logger.info("strata-lifecycle: the engine serves %s, not the selected %s; "
-                            "asking the app to load %s", served, model, model)
+                            "starting %s instead", served, model, model)
 
     if found and idle_app_root is None and not stale_model:
         with _STATE_LOCK:
@@ -1211,7 +1217,12 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     # App host up but its engine was idle-stopped: the port is open and /health is the
     # SPA shell, so the generic "bound but unhealthy" backoff below would wrongly block
     # the reload. Detect this specific state and load through the app instead.
-    if idle_app_root is None and not stale_model and launcher.port_open(host, port):
+    # The app host port itself is never a "bound engine": with prefer_app off it may be
+    # open (the user opened the app, or it is tray-resident) while nothing is loaded,
+    # and that must not block the headless start below -- the app host is not the
+    # engine the runtime start would use.
+    if idle_app_root is None and not stale_model and port != APP_HOST_PORT \
+            and launcher.port_open(host, port):
         now = time.monotonic()
         if now < _BOUND_UNHEALTHY_UNTIL:
             logger.debug("strata-lifecycle: %s:%s was recently unhealthy; not waiting again",

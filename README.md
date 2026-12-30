@@ -3,7 +3,15 @@
 Keeps Strata usable from Hermes: its served model stays in the picker, and a turn that
 needs Strata starts the model instead of failing with a bare connection error.
 
-**App-first (v1.5.0, the default):** the start goes *through the Strata desktop app* —
+**Headless-first (v1.5.2, the default):** a start runs `strata runtime start` for the
+saved profile with no desktop app spawned. The runtime writes Strata's own
+`runtime/`/`procs/` records, so when the Strata app is opened afterwards its
+`strata_status` scan reports the loaded model under `/api/native` `external` — the
+app sees it without Hermes ever launching it. The app host (47831) being open but
+idle never blocks the headless start, in either half. `prefer_app: true` keeps the
+app-first path below.
+
+**App-first (`prefer_app: true`):** the start goes *through the Strata desktop app* —
 `strata_app.py` finds its host API on `127.0.0.1:47831`, launches `strata-desktop.exe`
 without activation when it is not running, and posts the app's own load job. The app has
 no "start in tray" switch, so the launcher moves the shell's window off-screen the
@@ -77,7 +85,7 @@ All optional, under `plugins.entries.strata-lifecycle.settings`:
 | `autostart` | `true` | Start the saved profile on demand |
 | `sync_models` | `true` | Keep `models`, `model` and `context_length` in sync with the server |
 | `unload_on_switch` | `true` | Free VRAM when a turn runs on another provider |
-| `prefer_app` | `true` | Start the model THROUGH the desktop app (minimized, tray-resident; its GUI then always shows the instance). `false` = headless `runtime start` only |
+| `prefer_app` | `false` | Headless `runtime start` only (no app spawned; the app reports the loaded model under `external` when opened later). `true` = start THROUGH the desktop app (minimized, tray-resident; its GUI then owns the instance) |
 | `profile` | auto | Saved Strata profile to start (configured -> the app's startable `app-*` -> ours -> the only startable one) |
 | `provision_profile` | `hermes` | Name of the profile saved from an installed run config when nothing startable exists |
 | `strata_home` | auto | A non-default Strata install root |
