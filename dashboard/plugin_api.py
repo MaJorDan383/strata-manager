@@ -378,7 +378,7 @@ def _candidate_roots(configured_root: str) -> list[str]:
     return out
 
 
-def _live_root(configured_root: str, key: str) -> str | None:
+def _live_root(configured_root: str, key: str, strict: bool = False) -> str | None:
     """The answering root among the candidates, or None. Socket first, then /health.
 
     When several roots answer (the desktop app on 18500 with no model resident, a headless
@@ -432,13 +432,14 @@ def _live_root(configured_root: str, key: str) -> str | None:
             first_healthy = root
         if health.get("loaded"):
             return root
-    return first_healthy
+    return first_healthy if not strict else None
 
 
-def _wait_live_root(configured_root: str, key: str, deadline_s: float) -> str | None:
+def _wait_live_root(configured_root: str, key: str, deadline_s: float,
+                    strict: bool = False) -> str | None:
     deadline = time.time() + deadline_s
     while True:
-        found = _live_root(configured_root, key)
+        found = _live_root(configured_root, key, strict=strict)
         if found:
             return found
         if time.time() >= deadline:
@@ -1067,10 +1068,12 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
                 return
 
         _set_busy(loading=True, phase="waiting", target=model, error="")
-        live = _wait_live_root(root, key, 240.0)
+        live = _wait_live_root(root, key, 90.0, strict=True)
         if not live:
-            _set_busy(loading=False, phase="error",
-                      error="Strata did not answer /health within 240s")
+            # Headless never served (its run config's port is held, e.g. Basalt on
+            # 8080): the app load finds a free port itself. Hand off instead of
+            # POSTing /v1/load to the idle app host, which has no such route.
+            _app_load_worker(model)
             return
 
         _set_busy(loading=True, phase="loading", target=model, error="")
