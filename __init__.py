@@ -1020,8 +1020,12 @@ def _restart_app_host() -> str:
     """Replace a strict (shell-owned) host with a plugin-owned non-strict one.
 
     Only one host can hold the profile's chat store, so the shell must go
-    first; its host dies with it. Returns the new root or ``""``.
+    first; its host dies with it. Returns the new root or ``""``. When the
+    desktop app is open, its host belongs to the person: never kill it --
+    the load reports the refusal instead.
     """
+    if _desktop_app_pid() > 0:
+        return ""
     launcher = _launcher()
     launcher.kill_desktop_app()
     time.sleep(1.0)

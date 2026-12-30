@@ -412,6 +412,8 @@ def _live_root(configured_root: str, key: str, strict: bool = False) -> str | No
         if not launcher.port_open(host, port, 0.12):
             continue
         if port == _APP_HOST_PORT:
+            if strict:
+                continue             # the app host is a gateway, never a load target
             if app_mod.find_host(_APP_HOST_PORT) is None:
                 continue
             state = app_mod.app_state(cand, _HEALTH_TIMEOUT)
@@ -431,6 +433,10 @@ def _live_root(configured_root: str, key: str, strict: bool = False) -> str | No
         if first_healthy is None:
             first_healthy = root
         if health.get("loaded"):
+            return root
+        if strict:
+            # A Strata engine root that answers /health is the load target even
+            # before its weights are in (runtime start just bound it).
             return root
     return first_healthy if not strict else None
 
@@ -935,8 +941,12 @@ def _restart_app_host(settings: dict) -> str:
     """Replace a strict (shell-owned) host with a plugin-owned non-strict one.
 
     Only one host can hold the profile's chat store, so the shell must go
-    first; its host dies with it. Returns the new root or ``""``.
+    first; its host dies with it. Returns the new root or ``""``. When the
+    desktop app is open, its host belongs to the person: never kill it --
+    the load reports the refusal instead.
     """
+    if _desktop_app_pid() > 0:
+        return ""
     launcher = _launcher()
     launcher.kill_desktop_app()
     time.sleep(1.0)
