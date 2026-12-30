@@ -1150,3 +1150,132 @@ def settings_write(payload: dict) -> Any:
     except Exception as exc:  # health: allow BLE001
         return JSONResponse(status_code=500, content={"ok": False, "error": type(exc).__name__})
     return {"ok": True, **written}
+
+
+# ── picker selection watch (state.db) — proven Unsloth pattern ───────────────
+#
+# The Hermes picker writes a session's new model to state.db AT SELECTION TIME.
+# The agent half's pre_api_request only fires on the first prompt, so a
+# session-scoped picker pick is invisible until the user sends a message. A
+# read-only state.db poll closes that gap: the instant a session's model changes
+# to an id Strata serves, load it — no prompt required.
+#
+# Conservative by design:
+#   * only CHANGES are reacted to — the first poll is a silent baseline, so
+#     stale sessions never grab VRAM on dashboard boot;
+#   * only ids the Strata provider declares (providers.strata.models) are
+#     warmed, so a lookalike id on another provider never loads Strata;
+#   * already-resident / busy are respected via _served_state + _BUSY.
+
+_PICKER_WATCH_S = 1.5
+_picker_seen: dict = {}
+_picker_seen_lock = threading.Lock()
+_picker_started = False
+_picker_start_lock = threading.Lock()
+_SERVED_CACHE: tuple = (0.0, set())
+_SERVED_TTL = 15.0
+
+
+def _state_db_path() -> Path:
+    return _hermes_home() / "state.db"
+
+
+def _read_session_models() -> dict | None:
+    db = _state_db_path()
+    if not db.is_file():
+        return None
+    try:
+        import sqlite3
+
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = con.execute("SELECT id, model FROM sessions").fetchall()
+        finally:
+            con.close()
+    except Exception:  # health: allow BLE001
+        return None
+    return {str(r[0]): str(r[1] or "") for r in rows if r and r[0]}
+
+
+def _strata_served_ids() -> set:
+    """Model ids the Strata provider declares (what the Hermes picker lists)."""
+    global _SERVED_CACHE
+    now = time.monotonic()
+    if _SERVED_CACHE[1] and (now - _SERVED_CACHE[0]) < _SERVED_TTL:
+        return set(_SERVED_CACHE[1])
+    try:
+        ids = {str(m).strip().lower()
+               for m in _declared_model_ids(_provider_block()) if str(m).strip()}
+    except Exception:  # health: allow BLE001
+        ids = set()
+    _SERVED_CACHE = (now, ids)
+    return set(ids)
+
+
+def _picker_tick(seen: dict, current, served: set):
+    if current is None:
+        return [], seen
+    if not seen:
+        return [], dict(current)  # baseline
+    changed = [m for sid, m in current.items() if seen.get(sid) != m]
+    if not served:
+        return [], dict(current)
+    targets = []
+    for m in changed:
+        ml = str(m or "").strip().lower()
+        if not ml:
+            continue
+        if ml in served or any(ml.endswith("/" + s) for s in served):
+            targets.append(m)
+    return targets, dict(current)
+
+
+def _picker_warm(model: str) -> None:
+    """Load a picker-selected Strata model through the same path as the chip's Load."""
+    try:
+        with _BUSY_LOCK:
+            if _WORKER_IN_FLIGHT:
+                return
+        settings = _settings()
+        root = _api_root(str(settings["base_url"]).rstrip("/"))
+        key = _api_key(str(settings["key_env"]))
+        live = _live_root(root, key)
+        if live:
+            loaded, served, _ctx, _state = _served_state(live, key)
+            if loaded and served and served.strip().lower() == model.strip().lower():
+                return
+        load_model_route(_LoadBody(model=model))
+    except Exception:  # health: allow BLE001
+        pass
+
+
+def _start_picker_watcher() -> None:
+    global _picker_started
+    with _picker_start_lock:
+        if _picker_started:
+            return
+        _picker_started = True
+
+    def _loop():
+        while True:
+            try:
+                current = _read_session_models()
+                served = _strata_served_ids()
+                with _picker_seen_lock:
+                    targets, nxt = _picker_tick(_picker_seen, current, served)
+                    _picker_seen.clear()
+                    _picker_seen.update(nxt)
+                for m in targets:
+                    _picker_warm(m)
+                time.sleep(_PICKER_WATCH_S)
+            except Exception:  # health: allow BLE001
+                time.sleep(_PICKER_WATCH_S)
+
+    try:
+        threading.Thread(target=_loop, name="strata-picker-watch", daemon=True).start()
+    except Exception:  # health: allow BLE001
+        with _picker_start_lock:
+            _picker_started = False
+
+
+_start_picker_watcher()
