@@ -2207,6 +2207,63 @@ def test_idle_engine_wrong_model_is_not_adopted() -> None:
         agent._BOUND_UNHEALTHY_UNTIL = 0.0
 
 
+def test_dashboard_webui_autostart() -> None:
+    """Opening the web UI starts the engine (never a model) when nothing is up.
+
+    The pane's "Show Strata web UI" button mounts the frame, which fetches
+    /webui; with the engine down that fetch must spawn a headless
+    ``runtime start`` and serve the index once it answers -- and must never
+    POST /v1/load, since the web UI is served by the engine root itself.
+    """
+    try:
+        import fastapi  # noqa: F401
+        import pydantic  # noqa: F401
+    except Exception:
+        CHECKS.append("webui-autostart/import")
+        FAILURES.append("webui-autostart/import — fastapi/pydantic unavailable")
+        return
+    api = load("strata_plugin_api_webui_test", "dashboard/plugin_api.py")
+    spawned: list[str] = []
+    posts: list[str] = []
+    state: dict = {"healthy": set()}
+
+    def spawn(home, profile, log_path=None):
+        spawned.append(profile)
+        state["healthy"].add("18500")
+        return True, ""
+
+    api._settings = lambda: {"provider": "strata",
+                             "base_url": "http://127.0.0.1:18500/v1", "key_env": "K",
+                             "autostart": True, "sync_models": True,
+                             "profile": "", "strata_home": ""}
+    api._api_key = lambda *_: "k"
+    api._dashboard_profile = lambda home, settings: "hermes"
+    api._launcher = lambda: types.SimpleNamespace(
+        port_open=lambda host, port, timeout=0: str(port) in state["healthy"],
+        find_home=lambda explicit="": Path("C:/fake/Strata"),
+        spawn_runtime_start=spawn,
+        PORT_CANDIDATES=(18500, 18501, 18502, 8080, 8081))
+    api._health = lambda root, key, timeout=0: (
+        {"service": "strata", "loaded": False, "model": "m"}
+        if ":18500" in root and "18500" in state["healthy"] else None)
+    api._gui_live_root = lambda: None
+    api._post_json = lambda url, key, payload, timeout: (posts.append(url), (200, {}))[1]
+    api._get_html = lambda url, timeout=5.0: (
+        "<html><head><title>Strata</title></head><body>ui</body></html>"
+        if ":18500" in url and "18500" in state["healthy"] else None)
+
+    out = api.webui()
+    eq("webui-autostart/spawns-headless", spawned, ["hermes"])
+    eq("webui-autostart/serves-index", out.get("ok"), True)
+    check("webui-autostart/base-injected",
+          '<base href="http://127.0.0.1:18500/">' in out.get("html", ""))
+    eq("webui-autostart/no-model-load", posts, [])
+
+    # Already up: no second spawn.
+    api.webui()
+    eq("webui-autostart/up-no-respawn", spawned, ["hermes"])
+
+
 def main() -> int:
     for fn in (test_urls, test_matching, test_endpoint_message, test_settings_helpers,
                test_catalog, test_http_parsing, test_sync, test_read_tail, test_profiles,
@@ -2216,6 +2273,7 @@ def main() -> int:
                test_dashboard_shared_module_fresh,
                test_headless_idle_app_host, test_dashboard_picker_watch,
                test_dashboard_load_worker_idle_app_host,
+               test_dashboard_webui_autostart,
                test_package,
                test_main_model_watch, test_foreign_occupant_gate,
                test_gui_connection_registration,

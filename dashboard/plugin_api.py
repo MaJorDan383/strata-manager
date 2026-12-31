@@ -1329,12 +1329,50 @@ def _get_html(url: str, timeout: float = 5.0) -> str | None:
         return None
 
 
+# ── web UI ───────────────────────────────────────────────────────────────────
+
+_WEBUI_START_LOCK = threading.Lock()
+
+
+def _start_engine_only(root: str, key: str) -> str | None:
+    """Bind the engine (``runtime start``) without loading a model.
+
+    The web UI is served by the engine root itself, so opening the pane or
+    the full-page route needs a running engine, not a resident model. Same
+    headless path as ``_load_worker``'s start phase: discover the plugin's
+    own profile, spawn, wait for a live root. Returns the live root, or
+    ``None`` when nothing answers. Serialised so two frames opening at once
+    cannot spawn two engines.
+    """
+    with _WEBUI_START_LOCK:
+        live = _live_root(root, key) or _gui_live_root()
+        if live:
+            return live
+        try:
+            settings = _settings()
+            home = _launcher().find_home(str(settings.get("strata_home") or ""))
+            profile = _dashboard_profile(home, settings)
+            if not profile:
+                return None
+            ok, _error = _launcher().spawn_runtime_start(
+                home, profile, log_path=_PLUGIN_DIR / "_strata_start.log")
+            if not ok:
+                return None
+        except Exception:  # health: allow BLE001
+            return None
+        return _wait_live_root(root, key, 90.0, strict=True)
+
+
 @router.get("/webui")
 def webui() -> Any:
     settings = _settings()
     root = _api_root(str(settings["base_url"]))
     key = _api_key(str(settings["key_env"]))
     live = _live_root(root, key) or _gui_live_root()
+    if not live:
+        # Pressing "Show Strata web UI" starts the engine itself so the pane
+        # has something to render; a model is never loaded here.
+        live = _start_engine_only(root, key)
     if not live:
         return JSONResponse(status_code=409,
                             content={"ok": False, "error": "backend is not running"})
@@ -1495,12 +1533,22 @@ def _picker_tick(seen: dict, current, served: set):
 
 
 def _picker_warm(model: str) -> None:
-    """Load a picker-selected Strata model through the same path as the chip's Load."""
+    """Load a picker-selected Strata model through the same path as the chip's Load.
+
+    Honors ``autostart`` (Load on pick) first, like Basalt's ``_warm_now2``:
+    with the toggle off, a pick must not grab VRAM — the first prompt still
+    wakes the model via the gateway hook's ``pre_api_request``. Without this
+    gate the watch would load the model whenever the engine was already up,
+    since ``allow_start`` in the load worker only gates starting the engine,
+    not loading the weights.
+    """
     try:
+        settings = _settings()
+        if settings.get("autostart") is False:
+            return
         with _BUSY_LOCK:
             if _WORKER_IN_FLIGHT:
                 return
-        settings = _settings()
         root = _api_root(str(settings["base_url"]).rstrip("/"))
         key = _api_key(str(settings["key_env"]))
         live = _live_root(root, key) or _gui_live_root()

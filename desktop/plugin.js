@@ -111,7 +111,9 @@ function StrataFrame({ ctx }) {
     if (typeof ctx.rest !== 'function') { setError('no ctx.rest'); return }
     let cancelled = false
     setHtml(null); setError('')
-    ctx.rest('/webui', { timeoutMs: 10000 })
+    // Engine start on open can take up to the backend's 90s wait; the
+    // fetch must outlast it or the pane reports an error on a healthy start.
+    ctx.rest('/webui', { timeoutMs: 120000 })
       .then((r) => {
         if (cancelled || !aliveRef.current) return
         if (r && r.ok && typeof r.html === 'string') setHtml(r.html)
