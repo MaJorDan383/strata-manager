@@ -14,13 +14,14 @@
  * purple (idle/unloaded).
  *
  * Picker auto-load: selecting a Strata model in the Hermes model picker starts
- * the engine (POST /load) and opens the Strata web UI in its own bare Hermes
- * browser window (no address bar / tabs) via openStrataWindow(). The web UI is
- * also available as a full-page route and as a right-column pane
- * (PANES_AREA, placement 'right'). Mirrors the proven basalt-lifecycle SDK
- * seams. Detection is on open: /status probes the live engine (18500+ scan,
- * then the Strata app's own instance via /api/native), so loads started from
- * the app or the web UI show up without a Hermes-initiated load.
+ * the engine (POST /load). The web UI lives only in the right-column sidebar
+ * pane (hide-only chrome, so closing it never disables the plugin), toggled
+ * from the chip popup; it is also available as a full-page route and a
+ * sidebar nav entry. Mirrors the peripheral-vision pane seams and the
+ * basalt-lifecycle SDK seams. Detection is on open: /status probes the live
+ * engine (18500+ scan, then the Strata app's own instance via /api/native),
+ * so loads started from the app or the web UI show up without a
+ * Hermes-initiated load.
  * Plain ESM, jsx() calls (no JSX syntax), namespace SDK import for back-compat.
  */
 import * as sdk from '@hermes/plugin-sdk'
@@ -30,13 +31,11 @@ import { jsx } from 'react/jsx-runtime'
 const {
   cn, Codicon, DropdownMenu, DropdownMenuContent, DropdownMenuItem,
   DropdownMenuSeparator, DropdownMenuTrigger,
-  ROUTES_AREA, SIDEBAR_NAV_AREA, PANES_AREA, useQuery, useValue, host
+  ROUTES_AREA, SIDEBAR_NAV_AREA, PANES_AREA, useQuery, useValue, host, atom
 } = sdk
 
 const ID = 'strata-lifecycle'
 const PATH = '/strata'
-const PREVIEW_TABS_KEY = 'hermes.desktop.previewTabs.v2'
-const STRATA_TAB_ID = 'url:browser-strata'
 const POLL_MS = 3000
 const BUSY_POLL_MS = 1000
 const DOWN_POLL_MS = 2000
@@ -44,6 +43,27 @@ const NOTE = 'px-2 pb-1 text-xs text-muted-foreground'
 const MENU_LABEL =
   'px-2 py-1 text-[0.6875rem] font-semibold uppercase tracking-wide text-muted-foreground'
 const IDLE_PRESETS = [5, 15, 0]
+
+// The right-sidebar pane. The registry namespaces a contribution id as
+// `<pluginId>:<localId>`, so the pane registered below is reachable as
+// `strata-lifecycle:strata-right`.
+const PANE_ID = `${ID}:strata-right`
+// On-screen visibility of that pane (`host.paneVisibility` is memoized per id,
+// so this is resolved once and subscribed to normally — atom(false) for
+// desktops without it).
+const PANE_VISIBLE = typeof host.paneVisibility === 'function' ? host.paneVisibility(PANE_ID) : atom(false)
+// Whether the pane contribution is mounted right now. The chip hides the pane
+// by taking the contribution out of the host's pane area — ctx.register()
+// returns that disposer, and on this desktop build it is the only "hide" a
+// plugin is given. Visibility alone cannot answer "is the pane closed?"
+// then: an unregistered pane is still in the persisted layout tree, so the
+// host's own visibility atom can stay true for it. Both must hold for the
+// pane to be on screen.
+const PANE_MOUNTED = atom(false)
+// Where a chip-hidden pane is remembered across reloads (ctx.storage is the
+// plugin-scoped localStorage — the same persistence the app's own hidden
+// strip tabs have).
+const PANE_HIDDEN_KEY = 'paneHidden'
 
 function shortModel(id) {
   if (!id) return ''
@@ -59,64 +79,12 @@ function fmtCtx(n) {
   return String(v)
 }
 
-// Open the Strata web UI in its own Hermes browser window (no tabs strip,
-// no address bar — just the page plus a 34px titlebar). The SDK has no
-// URL-taking door, so this uses the raw preload bridge: register a pinned
-// url: preview tab in the persisted store (hermes.desktop.previewTabs.v2,
-// profile -> tabs) and pop it out with window.hermesDesktop.openBrowserWindow.
-// The pop-out window initializes its tab store from localStorage and
-// restores the tab on mount, so writing it here is enough. Returns true if
-// the window was opened, false if the bridge is unavailable. `url` is the
-// live engine root (no /v1) from /status, so a GUI-owned instance on a
-// freePort beyond 18500+ is what actually opens.
-function openStrataWindow(url) {
-  try {
-    const target = String(url || '').replace(/\/$/, '')
-    if (!/^https?:\/\//.test(target)) return false
-    const tab = {
-      id: STRATA_TAB_ID,
-      pinned: true,
-      target: { kind: 'url', label: 'Strata', source: target, url: target }
-    }
-    let store = {}
-    try {
-      const raw = window.localStorage.getItem(PREVIEW_TABS_KEY)
-      const parsed = raw ? JSON.parse(raw) : null
-      if (Array.isArray(parsed)) store = { default: parsed }
-      else if (parsed && typeof parsed === 'object') store = parsed
-    } catch { store = {} }
-    const keys = Object.keys(store).length ? Object.keys(store) : ['default']
-    for (const k of keys) {
-      const list = Array.isArray(store[k]) ? store[k].filter((t) => t && t.id !== STRATA_TAB_ID) : []
-      store[k] = [...list, tab]
-    }
-    if (!Object.prototype.hasOwnProperty.call(store, 'default')) store.default = [tab]
-    window.localStorage.setItem(PREVIEW_TABS_KEY, JSON.stringify(store))
-    const bridge = window.hermesDesktop
-    console.error('[strata-window] open', STRATA_TAB_ID, target, 'bridge=', !!(bridge && typeof bridge.openBrowserWindow === 'function'))
-    if (bridge && typeof bridge.openBrowserWindow === 'function') {
-      const r = bridge.openBrowserWindow(STRATA_TAB_ID)
-      if (r && typeof r.then === 'function') r.then((v) => console.error('[strata-window] result', JSON.stringify(v))).catch((e) => console.error('[strata-window] error', String(e)))
-      return true
-    }
-  } catch { /* fall through */ }
-  return false
-}
-
 function label(state) {
   if (!state || state.ok === false) return 'Strata ?'
   if (!state.server_up) return 'Strata off'
   const m = state.loaded && state.loaded[0]
   if (m) return `Strata ${shortModel(m)}`
   return 'Strata idle'
-}
-
-// Live engine root (web-UI URL) from a status payload: effective_base_url
-// carries /v1; the web UI serves at the root.
-function engineRoot(state) {
-  const base = String((state && state.effective_base_url) || '')
-  if (/^https?:\/\//.test(base)) return base.replace(/\/v1\/?$/, '').replace(/\/$/, '')
-  return ''
 }
 
 function StrataFrame({ ctx }) {
@@ -274,7 +242,7 @@ function draftFromStatus(state) {
   }
 }
 
-function StrataChip({ ctx }) {
+function StrataChip({ ctx, showPane, hidePane }) {
   const [pollMs, setPollMs] = useState(POLL_MS)
   const status = useQuery({
     queryKey: [ID, 'status'],
@@ -282,6 +250,11 @@ function StrataChip({ ctx }) {
     refetchInterval: pollMs
   })
   const pickedModel = useValue(host.state.model)
+  // On screen = mounted AND visible (see PANE_MOUNTED note above).
+  const paneVisible = useValue(PANE_VISIBLE)
+  const paneMounted = useValue(PANE_MOUNTED)
+  const paneOpen = Boolean(paneVisible && paneMounted)
+  const togglePane = () => { if (paneOpen) { if (typeof hidePane === 'function') hidePane() } else if (typeof showPane === 'function') showPane() }
   const [busyUnload, setBusyUnload] = useState(false)
   const [busyLoad, setBusyLoad] = useState(false)
   const [configBusy, setConfigBusy] = useState(false)
@@ -383,12 +356,8 @@ function StrataChip({ ctx }) {
         setBusyLoad(false)
         if (r && r.ok === false) setNotice(r.error || 'load failed')
         status.refetch()
-        // Auto-open the Strata web UI in its own Hermes browser window
-        // (bare pop-out, no address bar / tabs); fall back to the sidebar
-        // pane if the raw bridge is unavailable.
-        if (!openStrataWindow(engineRoot(status.data))) {
-          try { if (typeof ctx.navigate === 'function') ctx.navigate(PATH) } catch { /* noop */ }
-        }
+        // No auto-open: the web UI lives in the right-sidebar pane, toggled
+        // from the popup button (or the sidebar nav / full-page route).
       })
       .catch((e) => { if (aliveRef.current) { setBusyLoad(false); setNotice((e && e.message) || 'load failed'); status.refetch() } })
   }
@@ -464,7 +433,9 @@ function StrataChip({ ctx }) {
     { value: 'false', label: 'off' }
   ]
 
-  // Hermes model-picker auto-load: a Strata pick becomes a Load + web-UI open.
+  // Hermes model-picker auto-load: a Strata pick becomes a Load. No window
+  // opens automatically — the web UI is the right-sidebar pane, toggled from
+  // the popup (or the sidebar nav / full-page route).
   // Change-only: the mount selection is a baseline (a plugin reload must not
   // grab VRAM), and a model already resident or loading is never re-posted.
   useEffect(() => {
@@ -482,7 +453,7 @@ function StrataChip({ ctx }) {
     const isStrata = [...known].some((id) => id && (p === id || p.endsWith('/' + id) || p.includes(id)))
     if (!isStrata) {
       // Switching away re-arms the auto-load: picking the same Strata model
-      // again later must load (and open the web UI) once more.
+      // again later must load once more.
       autoLoadRef.current = ''
       return
     }
@@ -667,22 +638,15 @@ function StrataChip({ ctx }) {
             onPointerDown: (e) => { e.stopPropagation() },
             children: jsx('button', {
               type: 'button',
-              disabled: !up,
-              onClick: (e) => {
-                e.stopPropagation(); e.preventDefault()
-                if (!openStrataWindow(engineRoot(state))) {
-                  try { if (typeof ctx.navigate === 'function') ctx.navigate(PATH) } catch { /* noop */ }
-                }
-              },
+              onClick: (e) => { e.stopPropagation(); e.preventDefault(); togglePane() },
               style: {
                 display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, width: '100%',
                 padding: '5px 10px', borderRadius: 6, fontSize: 13, fontWeight: 600,
-                cursor: up ? 'pointer' : 'default', font: 'inherit', color: 'inherit',
+                cursor: 'pointer', font: 'inherit', color: 'inherit',
                 border: '1px solid rgba(127,127,127,0.3)',
-                background: 'rgba(127,127,127,0.06)',
-                opacity: up ? 1 : 0.55
+                background: 'rgba(127,127,127,0.06)'
               },
-              children: 'Open Strata web UI'
+              children: paneOpen ? 'Hide Strata web UI' : 'Show Strata web UI'
             })
           })
         ]
@@ -699,6 +663,30 @@ const CHIP_CSS = `
 .hermes-strata-chip-label { white-space: nowrap; max-width: 30ch; overflow: hidden; text-overflow: ellipsis; }
 `
 
+// The right-sidebar pane contribution. Hide-only chrome (`hideOnly: true`):
+// the tab has no ✕ — closing a single-pane plugin's only pane calls
+// setPluginEnabled(false) and takes the whole plugin (chip included) down
+// with it. Hide-only is the host's own answer to that: a Hide/Show row in the
+// zone menu and an auto-registered ⌘K "Toggle strip tab" command replace
+// Close, and the hidden state persists across launches. Mounted through a
+// disposer the chip can call (see register): hide unmounts the contribution,
+// show re-registers and asks the host to reveal it.
+function paneContribution(ctx) {
+  return {
+    id: 'strata-right',
+    area: PANES_AREA,
+    title: 'Strata',
+    data: {
+      placement: 'right',
+      width: '360px',
+      minWidth: '300px',
+      collapsible: true,
+      hideOnly: true
+    },
+    render: () => jsx(StrataFrame, { ctx })
+  }
+}
+
 export default {
   id: ID,
   name: 'Strata',
@@ -709,24 +697,59 @@ export default {
     document.head.append(style)
     ctx.onDispose(() => style.remove())
 
-    ctx.register({ id: 'strata-chip', area: 'statusBar.right', order: 33, render: () => jsx(StrataChip, { ctx }) })
+    // The sidebar pane: mounted through a disposer the chip can call.
+    // ctx.register() hands back a disposer that takes the contribution out
+    // of the host's pane area; on a desktop without host.dismissPane that
+    // is the one hide a plugin has, so the chip's hide is an unmount and
+    // its open re-registers before revealing. A pane hidden with the chip
+    // is remembered in ctx.storage; the host's own Hide row / "Toggle
+    // strip tab" command do the same for a hide made in the tab menu —
+    // revealPane clears both records.
+    let paneOff = null
+    const mountPane = () => {
+      if (paneOff) return
+      const off = ctx.register(paneContribution(ctx))
+      paneOff = typeof off === 'function' ? off : null
+      PANE_MOUNTED.set(true)
+    }
+    const unmountPane = () => {
+      const off = paneOff
+      paneOff = null
+      PANE_MOUNTED.set(false)
+      if (!off) return
+      try {
+        off()
+      } catch {
+        /* the host already took the contribution down */
+      }
+    }
+    const showPane = () => {
+      ctx.storage.set(PANE_HIDDEN_KEY, false)
+      mountPane()
+      if (typeof host.revealPane === 'function') {
+        host.revealPane(PANE_ID)
+      }
+    }
+    const hidePane = () => {
+      if (typeof host.dismissPane === 'function') {
+        host.dismissPane(PANE_ID)
+        return
+      }
+      unmountPane()
+      ctx.storage.set(PANE_HIDDEN_KEY, true)
+    }
+
+    if (ctx.storage.get(PANE_HIDDEN_KEY, false) === true) {
+      // Hidden with the chip last time — stay closed until the chip opens
+      // it again. The pane id is still in the persisted layout tree, so
+      // re-registering restores its slot.
+      PANE_MOUNTED.set(false)
+    } else {
+      mountPane()
+    }
+
+    ctx.register({ id: 'strata-chip', area: 'statusBar.right', order: 33, render: () => jsx(StrataChip, { ctx, showPane, hidePane }) })
     ctx.register({ id: 'strata-frame', area: ROUTES_AREA, data: { path: PATH }, render: () => jsx(StrataFrame, { ctx }) })
     ctx.register({ id: 'strata-nav', area: SIDEBAR_NAV_AREA, data: { path: PATH, label: 'Strata', codicon: 'server-process' } })
-    // Right-column pane: the same web UI docked in the right sidebar, in
-    // addition to the full-page route and the bare browser-window pop-out.
-    ctx.register({
-      id: 'strata-right',
-      area: PANES_AREA,
-      title: 'Strata',
-      data: {
-        placement: 'right',
-        dock: { pane: 'workspace', pos: 'right' },
-        width: '360px',
-        minWidth: '300px',
-        collapsible: true,
-        uncloseable: true
-      },
-      render: () => jsx(StrataFrame, { ctx })
-    })
   }
 }
