@@ -83,8 +83,52 @@ function label(state) {
   if (!state || state.ok === false) return 'Strata ?'
   if (!state.server_up) return 'Strata off'
   const m = state.loaded && state.loaded[0]
-  if (m) return `Strata ${shortModel(m)}`
+  if (m) return `Strata: ${shortModel(m)}`
   return 'Strata idle'
+}
+
+function WebUiBar({ title, root, onReload, logTag }) {
+  // The contained pane's top of frame — a slim "tools tab" header above the
+  // iframe (same style as the chip popups: thin borders, compact pills), so
+  // the pane reads as a window, not a bare page. Reload re-fetches /webui.
+  const btn = {
+    fontSize: 12, padding: '2px 8px', borderRadius: 6, cursor: 'pointer',
+    border: '1px solid rgba(127,127,127,0.3)', background: 'rgba(127,127,127,0.06)',
+    color: 'inherit', font: 'inherit'
+  }
+  return jsx('div', {
+    style: {
+      flexShrink: 0, display: 'flex', alignItems: 'center', gap: 8,
+      minHeight: 30, padding: '3px 8px', fontSize: 12,
+      borderBottom: '1px solid rgba(127,127,127,0.22)',
+      background: 'rgba(127,127,127,0.05)'
+    },
+    children: [
+      jsx('span', {
+        key: 'dot',
+        style: {
+          width: 8, height: 8, borderRadius: 999, flexShrink: 0,
+          background: root ? '#22c55e' : 'rgba(127,127,127,0.5)'
+        }
+      }),
+      jsx('span', { key: 'title', style: { fontWeight: 600, whiteSpace: 'nowrap' }, children: title }),
+      root ? jsx('span', {
+        key: 'url', title: root,
+        style: { opacity: 0.6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 },
+        children: root
+      }) : jsx('span', { key: 'url', style: { opacity: 0.6, flex: 1 }, children: 'starting…' }),
+      jsx('button', {
+        key: 'reload', type: 'button', style: btn,
+        onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (logTag) console.error(`[${logTag}] reload`); onReload() },
+        children: 'Reload'
+      }),
+      root ? jsx('button', {
+        key: 'open', type: 'button', style: btn,
+        onClick: (e) => { e.stopPropagation(); e.preventDefault(); window.open(root, '_blank', 'noopener') },
+        children: 'Open'
+      }) : null
+    ]
+  })
 }
 
 function StrataFrame({ ctx }) {
@@ -95,9 +139,28 @@ function StrataFrame({ ctx }) {
   // <base href="http://127.0.0.1:PORT/">, so the page's relative assets and
   // api/* fetches still resolve against the engine. No sandbox attr:
   // srcDoc inherits the parent origin, so localStorage works. Loopback-only.
+  // The pane carries the same "tools tab" header above the iframe as the
+  // other lifecycle panes (WebUiBar).
   const [html, setHtml] = useState(null)
+  const [root, setRoot] = useState('')
   const [error, setError] = useState('')
   const aliveRef = useRef(true)
+  const rootRef = useRef(null)
+  const fetchWebui = () => {
+    if (typeof ctx.rest !== 'function') { setError('no ctx.rest'); return }
+    setHtml(null); setRoot(''); setError('')
+    // Engine start on open can take up to the backend's 90s wait; the
+    // fetch must outlast it or the pane reports an error on a healthy start.
+    ctx.rest('/webui', { timeoutMs: 120000 })
+      .then((r) => {
+        if (!aliveRef.current) return
+        if (r && r.ok && typeof r.html === 'string') {
+          setHtml(r.html)
+          if (typeof r.root === 'string') setRoot(r.root)
+        } else setError((r && r.error) || 'Strata web UI unavailable')
+      })
+      .catch((e) => { if (aliveRef.current) setError((e && e.message) || 'Strata web UI unavailable') })
+  }
   useEffect(() => {
     aliveRef.current = true
     const onMsg = (e) => {
@@ -105,26 +168,26 @@ function StrataFrame({ ctx }) {
       if (d && d.__strata) console.error('[strata-frame]', JSON.stringify(d))
     }
     window.addEventListener('message', onMsg)
+    fetchWebui()
+    // A single-tab right zone is a top-edge zone: the host draws no tabstrip
+    // and the content starts at the window top, under the min/max/close
+    // cluster. Reserve the same 48px header band Basalt's content sits
+    // below (measured: zone top 7, content top 55). Only in a top-edge
+    // zone — the full-page route already has a page header above it.
+    window.setTimeout(() => {
+      const el = rootRef.current
+      if (el && el.closest && el.closest('[data-zone-pane][data-window-top="true"]')) el.style.paddingTop = '48px'
+    }, 0)
     return () => { aliveRef.current = false; window.removeEventListener('message', onMsg) }
-  }, [])
-  useEffect(() => {
-    if (typeof ctx.rest !== 'function') { setError('no ctx.rest'); return }
-    let cancelled = false
-    setHtml(null); setError('')
-    // Engine start on open can take up to the backend's 90s wait; the
-    // fetch must outlast it or the pane reports an error on a healthy start.
-    ctx.rest('/webui', { timeoutMs: 120000 })
-      .then((r) => {
-        if (cancelled || !aliveRef.current) return
-        if (r && r.ok && typeof r.html === 'string') setHtml(r.html)
-        else setError((r && r.error) || 'Strata web UI unavailable')
-      })
-      .catch((e) => { if (!cancelled && aliveRef.current) setError((e && e.message) || 'Strata web UI unavailable') })
-    return () => { cancelled = true }
   }, [ctx])
   return jsx('div', {
+    ref: rootRef,
     style: { width: '100%', height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 },
     children: [
+      jsx(WebUiBar, {
+        key: 'bar', title: 'Strata', root, logTag: 'strata-frame',
+        onReload: fetchWebui
+      }),
       html
         ? jsx('iframe', {
             key: 'strata-webui',
