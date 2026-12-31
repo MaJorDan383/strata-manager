@@ -674,7 +674,7 @@ def status() -> dict:
     if not isinstance(concurrency, dict):
         concurrency = {"serving": 0, "requested": 0}
 
-    return {
+    result = {
         "ok": True,
         "plugin": _PLUGIN_ID,
         "server_up": bool(up),
@@ -703,6 +703,13 @@ def status() -> dict:
         "diagnostics": diagnostics,
         "checked_at": time.time(),
     }
+    # Chip popup reads engine config from the same poll (mirrors Basalt's
+    # status-embedded engine_config); never let a profile probe break status.
+    try:
+        result["engine_config"] = _engine_config_summary(settings, ctx)
+    except Exception:  # health: allow BLE001
+        result["engine_config"] = {}
+    return result
 
 
 class _UnloadBody(BaseModel):
@@ -769,6 +776,10 @@ def _is_app_slot(profile_id: object) -> bool:
     return str(profile_id or "").strip().lower().startswith("app")
 
 
+_DASHBOARD_PROFILE_CACHE: tuple = (0.0, "", "")
+_DASHBOARD_PROFILE_TTL = 30.0
+
+
 def _dashboard_profile(home, settings: dict) -> str:
     """Saved profile for the Load button: configured, ours, or one made now.
 
@@ -781,7 +792,23 @@ def _dashboard_profile(home, settings: dict) -> str:
     The ``app-N`` slots are never chosen (see ``_is_app_slot``): this profile feeds
     the headless ``runtime start`` the plugin uses, and starting one of the app's own
     slots headlessly locks the app out of it.
+
+    Cached 30 s: /status embeds engine_config (which needs this) on every chip
+    poll, and the underlying probe spawns the CLI twice.
     """
+    global _DASHBOARD_PROFILE_CACHE
+    cache_key = (str(home), str(settings.get("profile") or ""),
+                 str(settings.get("provision_profile") or ""))
+    now = time.monotonic()
+    if (_DASHBOARD_PROFILE_CACHE[0] and (now - _DASHBOARD_PROFILE_CACHE[0]) < _DASHBOARD_PROFILE_TTL
+            and _DASHBOARD_PROFILE_CACHE[1] == cache_key):
+        return _DASHBOARD_PROFILE_CACHE[2]
+    result = _dashboard_profile_uncached(home, settings)
+    _DASHBOARD_PROFILE_CACHE = (now, cache_key, result)
+    return result
+
+
+def _dashboard_profile_uncached(home, settings: dict) -> str:
     configured = str(settings.get("profile") or "").strip()
     if configured:
         return configured
@@ -1054,7 +1081,7 @@ def _desktop_app_pid(fresh: bool = False) -> int:
     return pid
 
 
-_TOGGLE_KEYS = ("autostart",)
+_TOGGLE_KEYS = ("autostart", "unload_on_switch")
 _APP_PID_CACHE = (0.0, 0)
 _APP_PID_TTL = 2.0
 
@@ -1153,7 +1180,7 @@ def _read_run_config(path: Path) -> dict | None:
         return None
 
 
-def _engine_config_summary(settings: dict) -> dict:
+def _engine_config_summary(settings: dict, live_ctx: int = 0) -> dict:
     """Current context/slots for the plugin's profile, from its run-config args."""
     home = _launcher().find_home(str(settings.get("strata_home") or ""))
     profile = _dashboard_profile(home, settings) if home is not None else ""
@@ -1165,9 +1192,12 @@ def _engine_config_summary(settings: dict) -> dict:
             args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
             current["max_context"] = _arg_value(args, "--ctx")
             current["slots"] = _arg_value(args, "--parallel")
+    # restart_required: the saved window differs from the one actually served.
+    restart = bool(live_ctx and current["max_context"]
+                   and int(live_ctx) != int(current["max_context"]))
     return {**current, "context_options": list(_CONTEXT_OPTIONS),
             "slot_options": list(_SLOT_OPTIONS), "profile": profile,
-            "restart_required": True}
+            "restart_required": restart}
 
 
 @router.get("/config")

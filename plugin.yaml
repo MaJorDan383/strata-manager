@@ -1,5 +1,5 @@
 name: strata-lifecycle
-version: "1.7.0"
+version: "1.8.0"
 description: "Keep Strata's served model in the Hermes picker and start it on demand. When the Strata app is running and opted in (STRATA_API_TOKEN_FILE) the load goes THROUGH its host API, so the GUI owns and shows the instance; `strata runtime start` is the fallback for a closed app and never targets the app's own app-N profile slots."
 license: "MIT"
 platforms: ["windows"]

@@ -1634,7 +1634,7 @@ def on_pre_api_request(**kwargs) -> None:
             # a mid-turn fallback cannot yank the model the same turn is about to retry on)
             # AND this session is the one that had Strata in use. Changing the provider in
             # another session or chat must not evict the model that session still uses.
-            if UNLOAD_ON_SWITCH and turn_id and session_id:
+            if settings.get("unload_on_switch", UNLOAD_ON_SWITCH) and turn_id and session_id:
                 fire = False
                 with _STATE_LOCK:
                     if (not _TURN_SAW_STRATA.get(turn_id, False)

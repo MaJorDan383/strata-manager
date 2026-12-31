@@ -836,13 +836,16 @@ def test_turn_hooks() -> None:
                                  session_id="s2", retry_count=0)
         eq("hook/no-unload-other-session-later", seen["unload"], 0)
 
-        # The Strata session switching to another provider: exactly one unload. A stale
-        # settings key cannot turn the behaviour off -- it is a fixed constant.
+        # The Strata session switching to another provider: exactly one unload,
+        # and the chip's Unload-on-switch toggle gates it (off = stays resident).
         settings["unload_on_switch"] = False
         agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t3",
                                  session_id="s1", retry_count=0)
+        eq("hook/unload-off-respects-setting", seen["unload"], 0)
+        settings["unload_on_switch"] = True
+        agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t3",
+                                 session_id="s1", retry_count=0)
         eq("hook/unloads-session-after-switch", seen["unload"], 1)
-        eq("hook/unload-ignores-stale-setting", seen["unload"], 1)
         agent.on_pre_api_request(provider="openai-codex", base_url=None, turn_id="t3",
                                  session_id="s1", retry_count=0)
         eq("hook/unload-once-per-turn", seen["unload"], 1)
@@ -996,6 +999,9 @@ def test_dashboard() -> None:
     st = api.status()
     eq("dash/status-down", st["server_up"], False)
     eq("dash/status-down-ok-flag", st["ok"], True)
+    eq("dash/status-engine-config-embedded", isinstance(st.get("engine_config"), dict), True)
+    eq("dash/status-engine-config-options", st["engine_config"].get("context_options"),
+       [65536, 131072, 262144, 524288])
     eq("dash/status-effective-base-url", st.get("effective_base_url"), "http://127.0.0.1:18500/v1")
     eq("dash/status-model-row", [m["id"] for m in st["models"]],
        ["qwen4-35b-a3b-balanced", "llama-3-8b-instruct"])
@@ -1079,23 +1085,23 @@ def test_dashboard() -> None:
     eq("dash/load-without-autostart-refuses", api._busy_snapshot()["phase"], "error")
     settings["autostart"] = True
 
-    # Settings land in the override file, not config.yaml. Only autostart is a
-    # toggle now: unload_on_switch is a fixed constant and a stale client POST
-    # is dropped without an error or a write.
+    # Settings land in the override file, not config.yaml. autostart and
+    # unload_on_switch are both toggles (mirrors the Basalt chip); a stale
+    # client POST with an unknown key is dropped without an error or a write.
     with tempfile.TemporaryDirectory() as tmp:
         original_dir = api._PLUGIN_DIR
         api._PLUGIN_DIR = Path(tmp)
         try:
-            out = api.settings_write({"autostart": False})
+            out = api.settings_write({"autostart": False, "unload_on_switch": False})
             eq("dash/settings-ok", out["ok"], True)
             data = json.loads((Path(tmp) / "_settings_override.json").read_text())
             eq("dash/settings-written", data["autostart"], False)
-            check("dash/settings-no-removed-keys", "unload_on_switch" not in data)
-            out = api.settings_write({"unload_on_switch": True})
-            eq("dash/settings-removed-key-accepted", out["ok"], True)
+            eq("dash/settings-unload-on-switch-written", data["unload_on_switch"], False)
+            out = api.settings_write({"sync_models": True})
+            eq("dash/settings-unknown-key-accepted", out["ok"], True)
             data = json.loads((Path(tmp) / "_settings_override.json").read_text())
-            eq("dash/settings-removed-key-not-persisted", data.get("autostart"), False)
-            check("dash/settings-removed-key-still-absent", "unload_on_switch" not in data)
+            eq("dash/settings-unknown-key-not-persisted", data.get("autostart"), False)
+            check("dash/settings-unknown-key-absent", "sync_models" not in data)
             eq("dash/settings-bad-body", api.settings_write({}).status_code, 400)
         finally:
             api._PLUGIN_DIR = original_dir
