@@ -8,10 +8,21 @@ long-running actions a user asks for by hand:
 
 Routes
 ------
-- ``GET  /status``    backend liveness, served model, ownership, catalog, diagnostics
+- ``GET  /status``    backend liveness, served model, catalog, diagnostics
 - ``POST /load``      load the model now (starts the saved profile first if nothing serves)
 - ``POST /unload``    free VRAM now (Strata answers 409 while a request is running)
-- ``POST /settings``  toggle ``autostart``
+- ``POST /settings``  toggle ``autostart`` and ``idle_minutes``
+- ``GET  /webui``     Strata's own web UI, fetched server-side with a ``<base>`` injected
+- ``GET  /config``    engine rows (context, slots) from the profile's run-config args
+- ``POST /config``    stage context/slots, then restart and reload if resident
+
+Headless only: this plugin never starts ``strata-desktop.exe``. Loads go through
+``strata runtime start --profile P`` and ``POST /v1/load`` on the engine (18500+),
+and the engine's web UI at the same root is what tracks them. 8080 is Basalt's port.
+Detection on open works both ways: the agent registers the headless instance in the
+desktop app's ``model-providers.json`` so the app lists it when opened, and
+``_gui_live_root`` asks the app host (47831, ``/api/native``) for an app-owned
+engine when the chip or the right-pane web UI opens.
 
 Design notes that matter:
 
@@ -50,7 +61,6 @@ router = APIRouter()
 _PLUGIN_ID = "strata-lifecycle"
 _DEFAULT_BASE_URL = "http://127.0.0.1:18500"
 _DEFAULT_KEY_ENV = "STRATA_API_KEY"
-_APP_HOST_PORT = 47831
 _PROBE_TIMEOUT = 2.5
 # A backend that is binding (or loading weights) accepts the socket but does not answer,
 # so an HTTP probe costs the whole timeout on every poll. Probe the socket first and keep
@@ -61,11 +71,6 @@ _STATE_TIMEOUT = 1.5
 _UNLOAD_TIMEOUT = 200.0
 # A cold model load is minutes; the route accepts and returns, the worker gets the budget.
 _LOAD_TIMEOUT = 900.0
-#: How long the chip's load worker waits for a GUI-owned load to become resident before
-#: falling through to the headless fallback. The app's own cold load of a 15 GB model
-#: measured ~23 s (its job's ``readyMs``); a start needing longer is waited out with
-#: ``strata_app.gui_ready`` rather than answered with a second engine.
-_GUI_LOAD_WAIT_S = 20.0
 
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _OVERRIDE_NAME = "_settings_override.json"
@@ -80,11 +85,9 @@ _WORKER_IN_FLIGHT = False
 _SETTINGS_CACHE: dict | None = None
 _SETTINGS_AT = 0.0
 _SETTINGS_TTL = 2.0
-_APP_PID_CACHE: tuple[float, int] = (0.0, 0)
-_APP_PID_TTL = 10.0
 _LAUNCHER = None
 _CATALOG = None
-_APP_MOD = None
+_APP = None
 
 
 # ── shared modules, by path (the dashboard may not import the plugin package) ──
@@ -124,12 +127,11 @@ def _catalog_mod():
     return _CATALOG
 
 
-def _app_mod():
-    """``strata_app.py``: the running Strata app's host API (GUI-owned loads)."""
-    global _APP_MOD
-    if _APP_MOD is None:
-        _APP_MOD = _module("strata_app.py")
-    return _APP_MOD
+def _app():
+    global _APP
+    if _APP is None:
+        _APP = _module("strata_app.py")
+    return _APP
 
 
 # ── small helpers ────────────────────────────────────────────────────────────
@@ -200,7 +202,8 @@ def _settings() -> dict:
         return dict(_SETTINGS_CACHE)
     out = {"provider": "strata", "base_url": _DEFAULT_BASE_URL, "key_env": _DEFAULT_KEY_ENV,
            "autostart": True, "sync_models": True, "profile": "",
-           "provision_profile": "hermes", "strata_home": ""}
+           "provision_profile": "hermes", "strata_home": "",
+           "idle_minutes": 15, "unload_on_switch": True}
     cfg = _load_config()
     entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
     user = entry.get("settings") if isinstance(entry, dict) else None
@@ -208,16 +211,25 @@ def _settings() -> dict:
         for key in out:
             if key in user and user[key] is not None:
                 out[key] = user[key]
-    for flag in ("autostart", "sync_models"):
+    for flag in ("autostart", "sync_models", "unload_on_switch"):
         out[flag] = _as_bool(out[flag], True)
+    try:
+        out["idle_minutes"] = max(0, min(120, int(out["idle_minutes"])))
+    except (TypeError, ValueError):
+        out["idle_minutes"] = 15
     prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
     if isinstance(prov, dict):
         out["base_url"] = str(prov.get("base_url") or out["base_url"])
         out["key_env"] = str(prov.get("key_env") or out["key_env"])
     override = _read_json_file(_PLUGIN_DIR / _OVERRIDE_NAME)
-    for flag in ("autostart",):
+    for flag in ("autostart", "unload_on_switch"):
         if flag in override:
             out[flag] = _as_bool(override[flag], out[flag])
+    if "idle_minutes" in override:
+        try:
+            out["idle_minutes"] = max(0, min(120, int(override["idle_minutes"])))
+        except (TypeError, ValueError):
+            pass
     _SETTINGS_CACHE, _SETTINGS_AT = out, now
     return dict(out)
 
@@ -337,13 +349,10 @@ def _post_json(url: str, key: str, payload: dict | None, timeout: float) -> tupl
 
 
 def _candidate_roots(configured_root: str) -> list[str]:
-    """Roots to try: the configured one, the app host, then Strata's usual ports.
+    """Roots to try: the configured one, then Strata's usual engine ports (18500+).
 
-    The app host (47831) is the stable OpenAI gateway: same key as Hermes', proxies to
-    whatever engine the app loaded, and survives engine restarts that change the engine
-    port. The engine ports still matter (a headless ``runtime start`` never touches the
-    app host). One list for every route, so the chip cannot report "up" on a port the
-    Load button then fails to reach.
+    One list for every route, so the chip cannot report "up" on a port the Load button
+    then fails to reach. Never 8080: Basalt owns that port.
     """
     parsed = urllib.parse.urlparse(configured_root)
     host = parsed.hostname or "127.0.0.1"
@@ -356,7 +365,7 @@ def _candidate_roots(configured_root: str) -> list[str]:
     if not loopback:
         # A remote provider URL is the ONLY root we may query (and attach its key to).
         return out
-    for port in (_APP_HOST_PORT,) + tuple(_launcher().PORT_CANDIDATES):
+    for port in tuple(_launcher().PORT_CANDIDATES):
         cand = f"{scheme}://{host}:{port}"
         if cand not in out:
             out.append(cand)
@@ -366,12 +375,10 @@ def _candidate_roots(configured_root: str) -> list[str]:
 def _live_root(configured_root: str, key: str, strict: bool = False) -> str | None:
     """The answering root among the candidates, or None. Socket first, then /health.
 
-    When several roots answer (the desktop app on 18500 with no model resident, a headless
-    ``runtime start`` on 8080 with the weights loaded), prefer the one whose ``/health``
+    When several roots answer (a headless ``runtime start`` on 18500 with the weights
+    loaded, a second instance on 18501 with none), prefer the one whose ``/health``
     reports ``loaded: true`` so the chip never reports idle while Hermes' own instance
     serves. Falls back to the first healthy root when nothing is loaded yet.
-
-    The app host (``47831``) is skipped: it is a gateway, never an engine root.
     """
     launcher = _launcher()
     first_healthy: str | None = None
@@ -390,8 +397,6 @@ def _live_root(configured_root: str, key: str, strict: bool = False) -> str | No
             host_l = host.lower()
             local = host_l in ("localhost", "::1") or host_l.startswith("127.")
             port = 18500 if local else 80
-        if port == _APP_HOST_PORT:
-            continue             # the app host is a gateway, never a load target
         if not launcher.port_open(host, port, 0.12):
             continue
         # No key for the health probe: verify the service before attaching the key.
@@ -410,11 +415,43 @@ def _live_root(configured_root: str, key: str, strict: bool = False) -> str | No
     return first_healthy if not strict else None
 
 
+def _gui_live_root() -> str | None:
+    """Engine root of the instance the Strata app owns, or None.
+
+    The app's ``freePort`` walks up from 18500, so an app-owned instance can
+    sit beyond the engine scan (18500-18502). ``GET /api/native`` on the app
+    host (47831) names its port directly; the root is only trusted when its
+    own ``/health`` reports a loaded model, so an idle-stopped record or a
+    stale port never wins. This is what lets the chip and the right-pane web
+    UI see a load the GUI made itself -- and vice versa, ``gui_serving`` in
+    the agent half keeps Hermes pointed at it.
+    """
+    try:
+        app = _app()
+        root = app.host_root()
+        if not root:
+            return None
+        inst = app.ready_instance(app.app_state(root, _PROBE_TIMEOUT))
+        base = app.serving_base(root, inst) if inst else ""
+        if not base:
+            return None
+        engine_root = base.rstrip("/").removesuffix("/v1")
+        health = _health(engine_root, "", _HEALTH_TIMEOUT)
+        if health and health.get("loaded"):
+            return engine_root
+    except Exception:  # health: allow BLE001 -- GUI detection is a fallback only
+        pass
+    return None
+
+
 def _wait_live_root(configured_root: str, key: str, deadline_s: float,
                     strict: bool = False) -> str | None:
     deadline = time.time() + deadline_s
     while True:
         found = _live_root(configured_root, key, strict=strict)
+        if found:
+            return found
+        found = _gui_live_root()
         if found:
             return found
         if time.time() >= deadline:
@@ -433,72 +470,6 @@ def _health_ok(root: str, key: str, timeout: float = _HEALTH_TIMEOUT) -> bool:
     return _health(root, key, timeout) is not None
 
 
-def _probe_app_pid() -> int:
-    """``strata-desktop.exe`` PID, or 0. Same Toolhelp walk as the agent half."""
-    if os.name != "nt":
-        try:
-            import subprocess
-
-            out = subprocess.run(["ps", "-A", "-o", "pid=,comm="], capture_output=True,
-                                 text=True, timeout=10).stdout
-            for line in out.splitlines():
-                parts = line.split(None, 1)
-                if len(parts) == 2 and parts[0].isdigit() and \
-                        parts[1].strip().rsplit("/", 1)[-1].lower() in (
-                            "strata-desktop.exe", "strata-desktop"):
-                    return int(parts[0])
-        except Exception:  # health: allow BLE001
-            pass
-        return 0
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class PROCESSENTRY32W(ctypes.Structure):
-            _fields_ = [
-                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
-                ("th32ProcessID", wintypes.DWORD),
-                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
-                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
-                ("th32ParentProcessID", wintypes.DWORD),
-                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
-                ("szExeFile", wintypes.WCHAR * 260),
-            ]
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-        if snap == wintypes.HANDLE(-1).value or not snap:
-            return 0
-        try:
-            entry = PROCESSENTRY32W()
-            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
-            while ok:
-                if entry.szExeFile.lower() == "strata-desktop.exe":
-                    return int(entry.th32ProcessID)
-                ok = k32.Process32NextW(snap, ctypes.byref(entry))
-        finally:
-            k32.CloseHandle(snap)
-    except Exception:  # health: allow BLE001
-        pass
-    return 0
-
-
-def _desktop_app_pid(fresh: bool = False) -> int:
-    global _APP_PID_CACHE
-    now = time.monotonic()
-    if not fresh and _APP_PID_CACHE[0] and (now - _APP_PID_CACHE[0]) < _APP_PID_TTL:
-        return _APP_PID_CACHE[1]
-    pid = _probe_app_pid()
-    _APP_PID_CACHE = (now, pid)
-    return pid
-
-
 def _served_state(root: str, key: str) -> tuple[bool, str, int, dict]:
     """``(loaded, model, context, status)`` from ``/v1/status``; empty on failure.
 
@@ -506,9 +477,6 @@ def _served_state(root: str, key: str) -> tuple[bool, str, int, dict]:
     while the lighter ``/health`` already answers ``loaded`` + ``model``.
     Falling back to it keeps the chip from reporting "idle" at the exact
     moment the model becomes resident.
-
-    The app host (``47831``) has no ``/v1/status`` and its ``/health`` is the SPA
-    shell, and ``_live_root`` never selects it.
     """
     state = _json(f"{root}/v1/status", key, _STATE_TIMEOUT)
     if not isinstance(state, dict):
@@ -531,6 +499,13 @@ def _served_state(root: str, key: str) -> tuple[bool, str, int, dict]:
     cache = state.get("cache_max_tokens")
     if not ctx and isinstance(cache, int) and not isinstance(cache, bool):
         ctx = cache
+    # Surface live concurrency so the chip can show the slots row as "serving N".
+    concurrency = state.get("concurrency")
+    if isinstance(concurrency, dict):
+        state = {**state, "concurrency": {
+            "serving": concurrency.get("serving") if isinstance(concurrency.get("serving"), int) else 0,
+            "requested": concurrency.get("requested") if isinstance(concurrency.get("requested"), int) else 0,
+        }}
     return loaded, model, ctx, state
 
 
@@ -664,25 +639,12 @@ def status() -> dict:
     root = _api_root(base_url)
     key = _api_key(str(settings["key_env"]))
 
-    # Find the live server among the candidates: the app serves 18500+, a headless
-    # `runtime start` serves the run config's port (measured 8080), and the provider row
-    # may still name the other one.
-    live_root = _live_root(root, key)
-    app_pid = _desktop_app_pid()
-    # The app can own an instance on a port the engine scan does not cover (its
-    # ``freePort`` walks up from 18500), and ``/api/native`` is the only place that
-    # says so. Read it only when the app is actually running and the scan came up
-    # empty, so a closed app costs nothing.
-    gui_root, gui_model = "", ""
-    if app_pid and not live_root:
-        try:
-            gui_base, served_model = _app_mod().gui_serving()
-            gui_root = _api_root(gui_base) if gui_base else ""
-            gui_model = served_model if gui_root else ""
-        except Exception:  # health: allow BLE001 -- the chip degrades to the scan
-            gui_root, gui_model = "", ""
-    up = bool(live_root or gui_root)
-    probe_root = live_root or gui_root or root
+    # Find the live engine among the candidates (18500+), then the Strata
+    # app's own instance via /api/native (47831) -- an app-owned load can sit
+    # on a freePort beyond the scan, and the chip must see it either way.
+    live_root = _live_root(root, key) or _gui_live_root()
+    up = bool(live_root)
+    probe_root = live_root or root
     loaded, model, ctx, raw_state = _served_state(probe_root, key) if up else (False, "", 0, {})
 
     prov = _provider_block()
@@ -708,23 +670,21 @@ def status() -> dict:
         "agent_updated_at": runtime.get("updated_at") or 0,
     }
 
+    concurrency = raw_state.get("concurrency") if isinstance(raw_state, dict) else None
+    if not isinstance(concurrency, dict):
+        concurrency = {"serving": 0, "requested": 0}
+
     return {
         "ok": True,
         "plugin": _PLUGIN_ID,
         "server_up": bool(up),
         "base_url": base_url,
-        "effective_base_url": (live_root or gui_root or root) + "/v1",
+        "effective_base_url": (live_root or root) + "/v1",
         "loaded": [model] if (loaded and model) else [],
         "model": model if loaded else "",
         "models": models,
         "busy": _busy_snapshot(),
         "can_start": bool(settings["autostart"]),
-        # While the app owns the runtime its model is the app's to manage; that is
-        # disclosed in the menu and blocks only the automatic unload. ``gui_owned`` is
-        # the stronger statement: the app's own instance record says it is serving.
-        "app_pid": app_pid,
-        "app_owned": bool(app_pid),
-        "gui_owned": bool(gui_root),
         "can_unload": bool(up and loaded),
         "default_model": default_model,
         "configured_model": configured_model,
@@ -734,6 +694,11 @@ def status() -> dict:
         # workaround). Surface the number so the chip can say which case this is.
         "context": ctx,
         "context_below_floor": bool(ctx and ctx < 64000),
+        "concurrency": concurrency,
+        "autostart": bool(settings["autostart"]),
+        "unload_on_switch": bool(settings["unload_on_switch"]),
+        "app_pid": _desktop_app_pid(),
+        "idle_minutes": int(settings["idle_minutes"]),
         "uptime_s": (raw_state.get("uptime_s") if isinstance(raw_state, dict) else None),
         "diagnostics": diagnostics,
         "checked_at": time.time(),
@@ -750,28 +715,13 @@ def unload(body: _UnloadBody | None = None) -> Any:
     settings = _settings()
     root = _api_root(str(settings["base_url"]))
     key = _api_key(str(settings["key_env"]))
-    # Fresh, never the display cache: this destroys state, so ownership is read now -- but
-    # only to REPORT it. The user asked to free VRAM; refusing because the app happens to
-    # be running would kill the chip's main action in the normal configuration.
-    app_pid = _desktop_app_pid(fresh=True)
 
-    # Always locate the live root that has the model resident. The configured port may be
-    # held by the desktop app answering /health with no model loaded, while a headless
-    # `runtime start` (the one this plugin spawned) serves the weights on 8080. Probing only
-    # when the configured root is DOWN misses that case and reports "nothing is loaded".
-    live = _live_root(root, key)
-    gui_owned = False
-    if not live and app_pid:
-        # The app may own the instance on a port the engine scan does not cover.
-        try:
-            gui_base, _gm = _app_mod().gui_serving()
-            live = _api_root(gui_base) if gui_base else ""
-            gui_owned = bool(live)
-        except Exception:  # health: allow BLE001
-            live = ""
+    # Always locate the live root that has the model resident: the engine
+    # scan, then the app's own instance. Probing only the configured root
+    # misses an instance the start just bound on another 18500+ port.
+    live = _live_root(root, key) or _gui_live_root()
     if not live:
-        return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
-                "note": "backend is not running"}
+        return {"ok": True, "unloaded": [], "note": "backend is not running"}
     root = live
 
     wanted = str((body.model if body else "") or "").strip()
@@ -779,40 +729,20 @@ def unload(body: _UnloadBody | None = None) -> Any:
     if wanted and model and wanted != model:
         # Not a failure: the row's action is stateful and can race a poll, so a model that
         # is already gone is exactly the requested end state.
-        return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
-                "note": f"{wanted} is not resident"}
+        return {"ok": True, "unloaded": [], "note": f"{wanted} is not resident"}
     if not loaded:
-        return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
-                "note": "nothing is loaded"}
-
-    if gui_owned:
-        # Free the instance THROUGH the app: the engine's own route would drop the
-        # weights while the app's instance record still says "ready", which is the same
-        # GUI/state split this change exists to remove.
-        did, detail = _app_mod().gui_unload(wanted or model)
-        if did:
-            return {"ok": True, "unloaded": [model or wanted or "model"],
-                    "app_owned": True, "gui_owned": True, "status": "unloaded"}
-        if not detail:
-            # Nothing resident from the app's point of view: the requested end state.
-            return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
-                    "gui_owned": True, "note": "nothing is loaded"}
-        # The app refused (busy, token stale): fall through to the engine's route so a
-        # refused GUI unload does not strand the VRAM.
+        return {"ok": True, "unloaded": [], "note": "nothing is loaded"}
 
     code, payload = _post_json(f"{root}/v1/unload", key, {}, _UNLOAD_TIMEOUT)
     if code == 200:
-        return {"ok": True, "unloaded": [model or "model"], "app_owned": bool(app_pid),
-                "gui_owned": gui_owned,
+        return {"ok": True, "unloaded": [model or "model"],
                 "status": (payload or {}).get("status") if isinstance(payload, dict) else None}
     if code == 409:
-        return {"ok": False, "unloaded": [], "app_owned": bool(app_pid),
+        return {"ok": False, "unloaded": [],
                 "error": "a request is running or queued; Strata refused to unload"}
     if code == 0:
-        return {"ok": False, "unloaded": [], "app_owned": bool(app_pid),
-                "error": "Strata did not answer the unload"}
-    return {"ok": False, "unloaded": [], "app_owned": bool(app_pid),
-            "error": f"unload answered HTTP {code}"}
+        return {"ok": False, "unloaded": [], "error": "Strata did not answer the unload"}
+    return {"ok": False, "unloaded": [], "error": f"unload answered HTTP {code}"}
 
 
 class _LoadBody(BaseModel):
@@ -829,14 +759,12 @@ def _source_exists(entry: dict) -> bool:
 
 
 def _is_app_slot(profile_id: object) -> bool:
-    """Whether a profile id is one of the Strata app's own ``app-N`` slots.
+    """Whether a profile id is one of Strata's own ``app-N`` slots.
 
-    Mirrors the agent half's predicate: the two halves are loaded by path in separate
-    processes and share only ``strata_launch.py``/``strata_catalog.py``/``strata_app.py``.
-    Those slots belong to the desktop app -- ``loadEngine`` takes the first free one and
-    ``requireFreeSlot`` refuses a load while another session holds it -- so a headless
-    ``runtime start`` on one squats the slot the GUI needs, and produces a server the
-    packaged GUI cannot list (its ``/api/native`` ``external`` is hard-coded null).
+    Those slots belong to the desktop app -- ``loadEngine`` takes the first free one
+    and ``requireFreeSlot`` refuses a load while another session holds it -- so a
+    headless ``runtime start`` on one squats the slot the app needs. The plugin never
+    starts the GUI exe, but the profile store still lists its slots.
     """
     return str(profile_id or "").strip().lower().startswith("app")
 
@@ -850,9 +778,9 @@ def _dashboard_profile(home, settings: dict) -> str:
     ``strata profile create`` / ``strata profile use-config`` do the binding, so switching
     models in Strata is picked up without the user ever making a profile by hand.
 
-    The app's ``app-N`` slots are never chosen (see ``_is_app_slot``): this profile feeds
-    the *headless* ``runtime start`` fallback, and starting one of the GUI's own slots
-    headlessly locks the GUI out of it.
+    The ``app-N`` slots are never chosen (see ``_is_app_slot``): this profile feeds
+    the headless ``runtime start`` the plugin uses, and starting one of the app's own
+    slots headlessly locks the app out of it.
     """
     configured = str(settings.get("profile") or "").strip()
     if configured:
@@ -903,104 +831,96 @@ def _dash_pin(launcher, home, name: str, source: str, *, exists: bool) -> str:
 
 
 def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
-    """Start (if needed), load, then wait for residency. Reports phases via /status."""
+    """Start (if needed), load, then wait for residency. Reports phases via /status.
+
+    Headless only: ``runtime start`` binds the engine (18500+), then ``POST /v1/load``
+    loads the model. The engine's web UI at the same root tracks both.
+    """
     global _WORKER_IN_FLIGHT
     try:
         settings = _settings()
-        live = _live_root(root, key)
-        gui_owned = False
+        live = _live_root(root, key) or _gui_live_root()
+        if live:
+            # Already resident (headless or GUI-owned): don't start a duplicate.
+            loaded, served, _ctx, _state = _served_state(live, key)
+            if loaded and (not model or not served
+                           or served.strip().lower() == model.strip().lower()):
+                _set_busy(loading=False, phase="done", target=model or served, error="")
+                return
         if not live:
+            # A running Strata app is commanded first, so the load is visible
+            # in its own UI and in the right-pane web UI; headless is the
+            # fallback when the app is closed or has no token.
+            if model:
+                try:
+                    app = _app()
+                    gui_base, phase, detail = app.gui_load(model, wait_s=20.0)
+                except Exception:  # health: allow BLE001 -- app path is best-effort
+                    gui_base, phase, detail = "", "OFF", ""
+                if phase == getattr(app, "READY", "READY") and gui_base:
+                    engine_root = gui_base.rstrip("/").removesuffix("/v1")
+                    loaded, served, _ctx, _state = _served_state(engine_root, key)
+                    if loaded and served and served.strip().lower() == model.strip().lower():
+                        _set_busy(loading=False, phase="done", target=model, error="")
+                        return
+                elif phase == getattr(app, "LOADING", "LOADING"):
+                    try:
+                        waited = app.gui_ready(model, timeout=240.0, poll_s=2.0)
+                    except Exception:  # health: allow BLE001
+                        waited = ""
+                    if waited:
+                        engine_root = waited.rstrip("/").removesuffix("/v1")
+                        loaded, served, _ctx, _state = _served_state(engine_root, key)
+                        if loaded and served and served.strip().lower() == model.strip().lower():
+                            _set_busy(loading=False, phase="done", target=model, error="")
+                            return
+                elif phase == getattr(app, "FAILED", "FAILED"):
+                    _set_busy(loading=False, phase="error", target=model,
+                              error=detail or "Strata app failed to load the model")
+                    return
             if not allow_start:
                 _set_busy(loading=False, phase="error", error="backend is not running")
                 return
-            # GUI-owned first. The running Strata app starts and tracks the instance
-            # itself, so its GUI shows the model and its own Unload/Stop stay
-            # authoritative. A headless `runtime start` instead produces a server the
-            # packaged GUI cannot list (its /api/native `external` is hard-coded null)
-            # and squats one of the app's `app-N` profile slots, which locks the GUI out
-            # of its own Load ("Another Strata session may be using this model slot").
-            want = str(model or "").strip() or str(_provider_block().get("model") or "")
-            if want:
-                _set_busy(loading=True, phase="starting", target=want, error="", warning="")
-                base, phase, detail = _app_mod().gui_load(want, wait_s=_GUI_LOAD_WAIT_S)
-                if phase == _app_mod().READY:
-                    # ``gui_load`` answers in the agent half's ``.../v1`` convention; this
-                    # worker posts to ``{root}/v1/...``, so hand it the root.
-                    live, gui_owned = _api_root(base), True
-                elif phase == _app_mod().LOADING:
-                    # The app took the job: wait for ITS instance instead of putting a
-                    # second engine beside the one it is already starting.
-                    ready = _app_mod().gui_ready(want, timeout=_LOAD_TIMEOUT)
-                    live = _api_root(ready) if ready else ""
-                    gui_owned = bool(live)
-                    if not live:
-                        _set_busy(loading=False, phase="error",
-                                  error=(f"the Strata app did not finish loading {want}"
-                                         f" within {int(_LOAD_TIMEOUT)}s")[:300])
-                        return
-                elif phase == _app_mod().FAILED:
-                    # The app is the launcher here and it said no. Do not fall back to a
-                    # headless start: that would load a server the GUI cannot see (and,
-                    # for a model the app does not have, a DIFFERENT model).
-                    _set_busy(loading=False, phase="error",
-                              error=(detail or "the Strata app refused the load")[:300])
-                    return
-                elif _desktop_app_pid(fresh=True):
-                    # OFF: the app is running but was started without the opt-in, so this
-                    # load would be invisible to it. Say so on the chip, then load
-                    # headless so the click still does something.
-                    _set_busy(loading=True, phase="starting", target=want, error="",
-                              warning=("the Strata app is running but was started without "
-                                       "the API-token opt-in (STRATA_API_TOKEN_FILE); "
-                                       "loading headless, which the GUI cannot list"))
-            if not live:
-                home = _launcher().find_home(str(settings.get("strata_home") or ""))
-                profile = _dashboard_profile(home, settings)
-                if not profile:
-                    _set_busy(loading=False, phase="error",
-                              error="no saved Strata profile to start")
-                    return
-                _set_busy(loading=True, phase="starting", target=model, error="",
-                          warning="")
-                ok, error = _launcher().spawn_runtime_start(
-                    home, profile, log_path=_PLUGIN_DIR / "_strata_start.log")
-                if not ok:
-                    _set_busy(loading=False, phase="error", error=error)
-                    return
+            home = _launcher().find_home(str(settings.get("strata_home") or ""))
+            profile = _dashboard_profile(home, settings)
+            if not profile:
+                _set_busy(loading=False, phase="error",
+                          error="no saved Strata profile to start")
+                return
+            _set_busy(loading=True, phase="starting", target=model, error="", warning="")
+            ok, error = _launcher().spawn_runtime_start(
+                home, profile, log_path=_PLUGIN_DIR / "_strata_start.log")
+            if not ok:
+                _set_busy(loading=False, phase="error", error=error)
+                return
 
-        if gui_owned:
-            # The app owns the instance and already reported it resident on the port its
-            # own instance record names: verify that port instead of scanning for an
-            # engine and posting a second load beside the one the app is running.
-            _set_busy(loading=True, phase="waiting-resident", target=model, error="")
-        else:
-            _set_busy(loading=True, phase="waiting", target=model, error="")
-            live = _wait_live_root(root, key, 90.0, strict=True)
-            if not live:
-                # Background only: report the failure instead of launching the desktop
-                # app. The chip never opens the GUI; the runtime's own log says why.
+        _set_busy(loading=True, phase="waiting", target=model, error="")
+        live = _wait_live_root(root, key, 90.0, strict=True)
+        if not live:
+            # Background only: report the failure instead of launching anything else.
+            # The runtime's own log says why.
+            tail = ""
+            try:
+                tail = _launcher().read_tail(_PLUGIN_DIR / "_strata_start.log") or ""
+            except Exception:  # health: allow BLE001
                 tail = ""
-                try:
-                    tail = _launcher().read_tail(_PLUGIN_DIR / "_strata_start.log") or ""
-                except Exception:
-                    tail = ""
-                _set_busy(loading=False, phase="error",
-                          error=("the background runtime did not answer within 90s"
-                                 + (f" ({tail})" if tail else ""))[:300])
-                return
+            _set_busy(loading=False, phase="error",
+                      error=("the background runtime did not answer within 90s"
+                             + (f" ({tail})" if tail else ""))[:300])
+            return
 
-            _set_busy(loading=True, phase="loading", target=model, error="")
-            code, payload = _post_json(f"{live}/v1/load", key,
-                                       {"model": model} if model else {}, 60.0)
-            if code not in (200, 202):
-                detail = ""
-                if isinstance(payload, dict):
-                    err = payload.get("error")
-                    detail = (err.get("message") if isinstance(err, dict)
-                              else str(err or "")) or ""
-                _set_busy(loading=False, phase="error",
-                          error=detail or f"/v1/load answered {code or 'nothing'}")
-                return
+        _set_busy(loading=True, phase="loading", target=model, error="")
+        code, payload = _post_json(f"{live}/v1/load", key,
+                                   {"model": model} if model else {}, 60.0)
+        if code not in (200, 202):
+            detail = ""
+            if isinstance(payload, dict):
+                err = payload.get("error")
+                detail = (err.get("message") if isinstance(err, dict)
+                          else str(err or "")) or ""
+            _set_busy(loading=False, phase="error",
+                      error=detail or f"/v1/load answered {code or 'nothing'}")
+            return
 
         _set_busy(loading=True, phase="waiting-resident", target=model, error="")
         deadline = time.time() + _LOAD_TIMEOUT
@@ -1017,16 +937,6 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
                     warning = (f"Strata serves a {ctx:,}-token window, below Hermes' 64K "
                                f"floor — turns will be refused. Relaunch Strata with at "
                                f"least 64K context (--context 64k).")
-                if not gui_owned:
-                    # Only the headless fallback needs the bridge: the app already owns
-                    # a GUI-owned instance natively, so registering it as an external
-                    # "Strata (background)" API connection would just duplicate it in
-                    # Settings -> Models.
-                    try:
-                        _launcher().register_gui_connection(
-                            live, key, (served or model or "").strip(), ctx)
-                    except Exception:
-                        pass
                 _set_busy(loading=False, phase="done", target=model or served, error="",
                           warning=warning)
                 return
@@ -1060,9 +970,8 @@ def load_model_route(payload: _LoadBody | None = None) -> Any:
         _set_busy(loading=True, phase="starting", target=model, error="", warning="",
                   since=time.time())
 
-        # Background only: the chip never launches the desktop app. `runtime start`
-        # loads the model headless and the GUI picks it up through its API
-        # connection (register_gui_connection), so opening the GUI later is enough.
+        # Headless only: `runtime start` binds the engine and /v1/load loads the model;
+        # the engine's web UI at the same root shows both.
         threading.Thread(target=_load_worker, daemon=True,
                          args=(root, key, model, bool(settings["autostart"]))).start()
     except Exception as exc:  # health: allow BLE001
@@ -1079,7 +988,75 @@ def load_model_route(payload: _LoadBody | None = None) -> Any:
             "starting_backend": starting_backend}
 
 
+def _probe_app_pid() -> int:
+    """``strata-desktop.exe`` PID, or 0. Same Toolhelp walk as the agent half."""
+    if os.name != "nt":
+        try:
+            import subprocess
+
+            out = subprocess.run(["ps", "-A", "-o", "pid=,comm="], capture_output=True,
+                                 text=True, timeout=10).stdout
+            for line in out.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit() and \
+                        parts[1].strip().rsplit("/", 1)[-1].lower() in (
+                            "strata-desktop.exe", "strata-desktop"):
+                    return int(parts[0])
+        except Exception:  # health: allow BLE001
+            pass
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap == wintypes.HANDLE(-1).value or not snap:
+            return 0
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                if entry.szExeFile.lower() == "strata-desktop.exe":
+                    return int(entry.th32ProcessID)
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:  # health: allow BLE001
+        pass
+    return 0
+
+
+def _desktop_app_pid(fresh: bool = False) -> int:
+    global _APP_PID_CACHE
+    now = time.monotonic()
+    if not fresh and _APP_PID_CACHE[0] and (now - _APP_PID_CACHE[0]) < _APP_PID_TTL:
+        return _APP_PID_CACHE[1]
+    pid = _probe_app_pid()
+    _APP_PID_CACHE = (now, pid)
+    return pid
+
+
 _TOGGLE_KEYS = ("autostart",)
+_APP_PID_CACHE = (0.0, 0)
+_APP_PID_TTL = 2.0
 
 
 @router.post("/settings")
@@ -1091,10 +1068,16 @@ def settings_write(payload: dict) -> Any:
     per file removes the race; the agent merges this file over the config defaults.
     """
     keys = [k for k in _TOGGLE_KEYS if isinstance(payload, dict) and k in payload]
-    if not keys:
+    idle = None
+    if isinstance(payload, dict) and "idle_minutes" in payload:
+        try:
+            idle = max(0, min(120, int(payload["idle_minutes"])))
+        except (TypeError, ValueError):
+            idle = None
+    if not keys and idle is None:
         if isinstance(payload, dict) and payload:
-            # A stale client may still send a removed toggle (e.g. unload_on_switch):
-            # accept and drop it without writing anything.
+            # A stale client may still send a removed toggle: accept and drop it
+            # without writing anything.
             return {"ok": True}
         return JSONResponse(status_code=400, content={"ok": False, "error": "nothing to set"})
 
@@ -1106,6 +1089,9 @@ def settings_write(payload: dict) -> Any:
             for key in keys:
                 written[key] = _as_bool(payload[key], current.get(key, True))
                 current[key] = written[key]
+            if idle is not None:
+                current["idle_minutes"] = idle
+                written["idle_minutes"] = idle
             _write_json_atomic(path, current)
         global _SETTINGS_CACHE, _SETTINGS_AT
         _SETTINGS_CACHE, _SETTINGS_AT = None, 0.0
@@ -1114,6 +1100,290 @@ def settings_write(payload: dict) -> Any:
     except Exception as exc:  # health: allow BLE001
         return JSONResponse(status_code=500, content={"ok": False, "error": type(exc).__name__})
     return {"ok": True, **written}
+
+
+# ── engine config (context / slots from the profile's run-config args) ──────
+
+_CONTEXT_OPTIONS = [65536, 131072, 262144, 524288]
+_SLOT_OPTIONS = [1, 2, 3, 4]
+_PROFILE_SOURCES_CACHE: tuple = (0.0, {})
+_PROFILE_SOURCES_TTL = 30.0
+
+
+def _profile_sources(settings: dict) -> dict:
+    """``{profile_id: source_config_path}`` from ``strata profile list``, cached 30 s."""
+    global _PROFILE_SOURCES_CACHE
+    now = time.monotonic()
+    if _PROFILE_SOURCES_CACHE[0] and (now - _PROFILE_SOURCES_CACHE[0]) < _PROFILE_SOURCES_TTL:
+        return dict(_PROFILE_SOURCES_CACHE[1])
+    launcher = _launcher()
+    home = launcher.find_home(str(settings.get("strata_home") or ""))
+    out: dict = {}
+    if home is not None:
+        ok, payload = launcher.run_cli_json(
+            home, ["profile", "list", "--output", "json"], timeout=20.0)
+        if ok and isinstance(payload, dict):
+            for entry in payload.get("profiles") or []:
+                if isinstance(entry, dict) and entry.get("id") and entry.get("source_config"):
+                    out[str(entry["id"])] = str(entry["source_config"])
+    _PROFILE_SOURCES_CACHE = (now, out)
+    return dict(out)
+
+
+def _arg_value(args: list, flag: str) -> int:
+    for i, token in enumerate(args):
+        if token == flag and i + 1 < len(args):
+            try:
+                return int(args[i + 1])
+            except (TypeError, ValueError):
+                return 0
+        if isinstance(token, str) and token.startswith(flag + "="):
+            try:
+                return int(token.split("=", 1)[1])
+            except ValueError:
+                return 0
+    return 0
+
+
+def _read_run_config(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except Exception:  # health: allow BLE001
+        return None
+
+
+def _engine_config_summary(settings: dict) -> dict:
+    """Current context/slots for the plugin's profile, from its run-config args."""
+    home = _launcher().find_home(str(settings.get("strata_home") or ""))
+    profile = _dashboard_profile(home, settings) if home is not None else ""
+    source = _profile_sources(settings).get(profile, "") if profile else ""
+    current: dict = {"max_context": 0, "slots": 0}
+    if source:
+        cfg = _read_run_config(Path(source))
+        if isinstance(cfg, dict):
+            args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
+            current["max_context"] = _arg_value(args, "--ctx")
+            current["slots"] = _arg_value(args, "--parallel")
+    return {**current, "context_options": list(_CONTEXT_OPTIONS),
+            "slot_options": list(_SLOT_OPTIONS), "profile": profile,
+            "restart_required": True}
+
+
+@router.get("/config")
+def get_config() -> dict:
+    return {"ok": True, **_engine_config_summary(_settings())}
+
+
+class _ConfigBody(BaseModel):
+    max_context: int = 0
+    slots: int = 0
+
+
+def _set_arg(args: list, flag: str, value: int) -> list:
+    """Replace flag's value in *args* (insert at the end when absent)."""
+    out = list(args)
+    for i, token in enumerate(out):
+        if token == flag:
+            if i + 1 < len(out):
+                out[i + 1] = str(value)
+            else:
+                out.append(str(value))
+            return out
+        if isinstance(token, str) and token.startswith(flag + "="):
+            out[i] = f"{flag}={value}"
+            return out
+    out.extend([flag, str(value)])
+    return out
+
+
+@router.post("/config")
+def set_config(body: _ConfigBody) -> Any:
+    """Apply context/slots: edit the run-config args, restart, reload if resident."""
+    settings = _settings()
+    if body.max_context and body.max_context not in _CONTEXT_OPTIONS:
+        return JSONResponse(status_code=400,
+                            content={"ok": False, "error": "unknown context"})
+    if body.slots and body.slots not in _SLOT_OPTIONS:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "unknown slots"})
+    if not body.max_context and not body.slots:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "nothing to set"})
+
+    home = _launcher().find_home(str(settings.get("strata_home") or ""))
+    profile = _dashboard_profile(home, settings) if home is not None else ""
+    source = _profile_sources(settings).get(profile, "") if profile else ""
+    if not source:
+        return JSONResponse(status_code=409, content={
+            "ok": False, "error": "no saved profile with a run config to edit"})
+    path = Path(source)
+    cfg = _read_run_config(path)
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("args"), list):
+        return JSONResponse(status_code=409,
+                            content={"ok": False, "error": "run config has no args to edit"})
+    args = list(cfg["args"])
+    if body.max_context:
+        args = _set_arg(args, "--ctx", int(body.max_context))
+    if body.slots:
+        args = _set_arg(args, "--parallel", int(body.slots))
+    cfg["args"] = args
+    try:
+        prev = path.with_suffix(path.suffix + ".prev.json")
+        if path.is_file():
+            prev.write_text(path.read_text(encoding="utf-8-sig", errors="replace"),
+                            encoding="utf-8")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        return JSONResponse(status_code=500,
+                            content={"ok": False, "error": f"could not write run config: {exc}"})
+
+    root = _api_root(str(settings["base_url"]))
+    key = _api_key(str(settings["key_env"]))
+    live = _live_root(root, key)
+    was_loaded = False
+    served_model = ""
+    if live:
+        was_loaded, served_model, _ctx, _state = _served_state(live, key)
+    if live and home is not None:
+        _launcher().runtime_stop(home, profile)
+    ok, error = _launcher().spawn_runtime_start(
+        home, profile, log_path=_PLUGIN_DIR / "_strata_start.log") if home is not None else (False, "no Strata install")
+    if not ok:
+        return {"ok": False, "error": error, "restarted": False}
+    live = _wait_live_root(root, key, 90.0, strict=True)
+    if not live:
+        return {"ok": False, "error": "restarted but the engine did not answer", "restarted": True}
+    reloaded = False
+    if was_loaded:
+        code, _payload = _post_json(f"{live}/v1/load", key,
+                                    {"model": served_model} if served_model else {}, 60.0)
+        reloaded = code in (200, 202)
+    return {"ok": True, "restarted": True, "reloaded": reloaded,
+            "max_context": int(body.max_context or 0), "slots": int(body.slots or 0)}
+
+
+# ── web UI: Strata's own index, fetched server-side ──────────────────────────
+
+_REPORTER = """
+<script>
+window.__strataReport = function () {
+  try {
+    var b = document.body;
+    window.parent.postMessage({__strata: 1, readyState: document.readyState,
+      bodyChildren: b ? b.children.length : -1,
+      scripts: document.querySelectorAll('script').length,
+      styles: document.querySelectorAll('style,link[rel=stylesheet]').length,
+      buttons: document.querySelectorAll('button').length,
+      inputs: document.querySelectorAll('input,select,textarea').length,
+      localStorage: !!window.localStorage}, '*');
+  } catch (e) {}
+};
+window.addEventListener('error', function (ev) {
+  window.parent.postMessage({__strata: 1, error: String(ev.message || ev.type)}, '*');
+});
+window.__strataReport();
+window.addEventListener('load', window.__strataReport);
+</script>
+"""
+
+
+def _get_html(url: str, timeout: float = 5.0) -> str | None:
+    req = urllib.request.Request(url, headers={"Accept": "text/html"})
+    try:
+        with _URL_OPENER.open(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return resp.read().decode("utf-8", errors="replace")
+    except Exception:  # health: allow BLE001
+        return None
+
+
+@router.get("/webui")
+def webui() -> Any:
+    settings = _settings()
+    root = _api_root(str(settings["base_url"]))
+    key = _api_key(str(settings["key_env"]))
+    live = _live_root(root, key) or _gui_live_root()
+    if not live:
+        return JSONResponse(status_code=409,
+                            content={"ok": False, "error": "backend is not running"})
+    html = _get_html(live + "/")
+    if html is None or "<html" not in html.lower():
+        return JSONResponse(status_code=502,
+                            content={"ok": False, "error": "engine returned no web UI"})
+    base = f'<base href="{live}/">'
+    if "<head>" in html.lower():
+        idx = html.lower().index("<head>") + len("<head>")
+        html = html[:idx] + base + html[idx:]
+    elif "<head" in html.lower():
+        idx = html.lower().index("<head")
+        end = html.index(">", idx) + 1
+        html = html[:end] + base + html[end:]
+    else:
+        html = base + html
+    if "</body>" in html.lower():
+        idx = html.lower().rindex("</body>")
+        html = html[:idx] + _REPORTER + html[idx:]
+    else:
+        html = html + _REPORTER
+    return {"ok": True, "html": html}
+
+
+# ── idle unload watcher ──────────────────────────────────────────────────────
+
+_IDLE_SEEN_AT = 0.0
+_idle_started = False
+_idle_start_lock = threading.Lock()
+
+
+def _start_idle_watcher() -> None:
+    global _idle_started
+    with _idle_start_lock:
+        if _idle_started:
+            return
+        _idle_started = True
+
+    def _loop():
+        global _IDLE_SEEN_AT
+        while True:
+            try:
+                settings = _settings()
+                idle = int(settings.get("idle_minutes") or 0)
+                if idle > 0:
+                    root = _api_root(str(settings["base_url"]))
+                    key = _api_key(str(settings["key_env"]))
+                    live = _live_root(root, key) or _gui_live_root()
+                    if live:
+                        loaded, _model, _ctx, state = _served_state(live, key)
+                        activity = state.get("activity") if isinstance(state, dict) else None
+                        in_flight = 0
+                        last_req = 0.0
+                        if isinstance(activity, dict):
+                            in_flight = activity.get("in_flight") or 0
+                            last_req = float(activity.get("last_request_at") or 0)
+                        if in_flight:
+                            _IDLE_SEEN_AT = time.time()
+                        elif loaded:
+                            if last_req:
+                                quiet_for = time.time() - last_req
+                            elif _IDLE_SEEN_AT:
+                                quiet_for = time.time() - _IDLE_SEEN_AT
+                            else:
+                                _IDLE_SEEN_AT = time.time()
+                                quiet_for = 0.0
+                            if quiet_for > idle * 60:
+                                _post_json(f"{live}/v1/unload", key, {}, _UNLOAD_TIMEOUT)
+                                _IDLE_SEEN_AT = time.time()
+                time.sleep(15.0)
+            except Exception:  # health: allow BLE001
+                time.sleep(15.0)
+
+    try:
+        threading.Thread(target=_loop, name="strata-idle-watch", daemon=True).start()
+    except Exception:  # health: allow BLE001
+        with _idle_start_lock:
+            _idle_started = False
 
 
 # ── picker selection watch (state.db) — proven Unsloth pattern ───────────────
@@ -1203,7 +1473,7 @@ def _picker_warm(model: str) -> None:
         settings = _settings()
         root = _api_root(str(settings["base_url"]).rstrip("/"))
         key = _api_key(str(settings["key_env"]))
-        live = _live_root(root, key)
+        live = _live_root(root, key) or _gui_live_root()
         if live:
             loaded, served, _ctx, _state = _served_state(live, key)
             if loaded and served and served.strip().lower() == model.strip().lower():
@@ -1242,4 +1512,5 @@ def _start_picker_watcher() -> None:
             _picker_started = False
 
 
+_start_idle_watcher()
 _start_picker_watcher()

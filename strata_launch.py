@@ -30,16 +30,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-#: The engine port the Strata desktop app picks (host/server/native-control.mjs:
-#: ``DEFAULT_PORT = 18500``, "18500+ range"). Only used when a base URL names none.
+#: The engine port Strata picks (host/server/native-control.mjs: ``DEFAULT_PORT =
+#: 18500``, "18500+ range"). Only used when a base URL names none.
 DEFAULT_PORT = 18500
-#: The desktop shell's own App Host port (``shell-prefs.json`` port 0 => 47831; the
-#: shell tries the next free port if it is taken).
-APP_HOST_PORT = 47831
-#: The CLI's own default port (``strata launch`` --port 8080); probed as a second guess.
-CLI_PORT = 8080
-#: The app's configured port may drift upward when 18500 is taken ("18500+ range").
-PORT_CANDIDATES = (DEFAULT_PORT, DEFAULT_PORT + 1, DEFAULT_PORT + 2, CLI_PORT, 8080 + 1)
+#: The configured port may drift upward when 18500 is taken ("18500+ range").
+#: Never 8080 -- that is Basalt's, and the Strata CLI's own default.
+PORT_CANDIDATES = (DEFAULT_PORT, DEFAULT_PORT + 1, DEFAULT_PORT + 2)
 
 _INTERPRETERS = (
     "control/python/python.exe",
@@ -280,7 +276,7 @@ def cli_env(extra: dict | None = None) -> dict:
     return env
 
 
-def hidden_popen_kwargs(*, minimized: bool = False) -> dict:
+def hidden_popen_kwargs() -> dict:
     """Windows flags that keep a spawned CLI from ever showing a console window.
 
     ``DETACHED_PROCESS`` gives the child *no* console, and Windows then **ignores**
@@ -292,10 +288,8 @@ def hidden_popen_kwargs(*, minimized: bool = False) -> dict:
     background service ("keeps serving after this terminal closes").
 
     ``STARTUPINFO``/``SW_HIDE`` mirrors what Strata's own launcher does for its engine.
-
-    ``minimized=True`` is reserved for GUI children: instead of hiding the window
-    outright it starts minimized without activation (``SW_SHOWMINNOACTIVE``). The plugin
-    itself only spawns the headless runtime, so it never passes it.
+    This plugin only ever spawns the headless runtime, so there is no GUI child to
+    minimise.
     """
     if os.name != "nt":
         return {"start_new_session": True}
@@ -307,10 +301,7 @@ def hidden_popen_kwargs(*, minimized: bool = False) -> dict:
     if startupinfo_factory is not None:
         info = startupinfo_factory()
         info.dwFlags |= startf_use_showwindow
-        if minimized:
-            info.wShowWindow = getattr(subprocess, "SW_SHOWMINNOACTIVE", 7)
-        else:
-            info.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        info.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
         kwargs["startupinfo"] = info
     return kwargs
 

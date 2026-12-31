@@ -106,6 +106,8 @@ def load(name: str, filename: str):
     # fake so no test can reach the live host.
     if hasattr(mod, "_APP_MOD"):
         mod._APP_MOD = FAKE_APP
+    if hasattr(mod, "_APP"):
+        mod._APP = FAKE_APP
     return mod
 
 
@@ -984,7 +986,8 @@ def test_dashboard() -> None:
     api._settings = lambda: {"provider": "strata",
                              "base_url": "http://127.0.0.1:18500", "key_env": "K",
                              "autostart": True, "sync_models": True,
-                             "profile": "", "strata_home": ""}
+                             "profile": "", "strata_home": "",
+                             "unload_on_switch": True, "idle_minutes": 15}
 
     # Down.
     api._INSTALLED_AT = 0.0
@@ -997,7 +1000,8 @@ def test_dashboard() -> None:
     eq("dash/status-model-row", [m["id"] for m in st["models"]],
        ["qwen4-35b-a3b-balanced", "llama-3-8b-instruct"])
     check("dash/status-has-diagnostics", isinstance(st.get("diagnostics"), dict))
-    check("dash/status-no-app-toggle", "prefer_app" not in st and "unload_on_switch" not in st)
+    check("dash/status-no-app-toggle", "prefer_app" not in st)
+    eq("dash/status-unload-on-switch-field", st.get("unload_on_switch"), True)
     eq("dash/status-app-pid-field", st.get("app_pid"), 0)
     # Installed list is cached: a second status() must not spawn the CLI again.
     calls_before = len(cli_calls)

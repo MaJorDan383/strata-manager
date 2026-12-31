@@ -1715,6 +1715,17 @@ def _background_initial_sync() -> None:
         key = _api_key(str(settings.get("key_env") or DEFAULT_KEY_ENV))
         found = _discover_endpoint(base_url, key)
         if found is None:
+            # The engine scan only covers 18500-18502; an app-owned instance
+            # can sit further up freePort's walk. Ask the app host directly.
+            try:
+                gui_base, gui_model = _app().gui_serving()
+            except Exception:  # health: allow BLE001
+                gui_base, gui_model = "", ""
+            if gui_base:
+                health = _health(_api_root(gui_base), "") or {}
+                if health:
+                    found = (_api_root(gui_base), health)
+        if found is None:
             return
         root, health = found
         if root != _api_root(base_url):
