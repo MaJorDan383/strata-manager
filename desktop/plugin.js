@@ -244,6 +244,31 @@ function draftFromStatus(state) {
   }
 }
 
+function ToggleRow({ key: _k, icon, label, value, onChange, title, divider }) {
+  // Settings-only row (Unsloth chip style): whole row is a menu item,
+  // click-to-apply. The green On / muted Off capsule is the readout.
+  const on = value !== false
+  return jsx(DropdownMenuItem, {
+    key: _k,
+    title: title || label,
+    style: divider ? { borderTop: '1px solid rgba(127,127,127,0.18)' } : undefined,
+    onSelect: () => onChange(!on),
+    children: [
+      jsx(Codicon, { name: icon, className: 'mr-2 text-xs' }),
+      jsx('span', { className: 'font-medium', children: label }),
+      jsx('span', {
+        style: {
+          marginLeft: 8, padding: '0 6px', borderRadius: 999, fontSize: 11,
+          fontWeight: 600, color: on ? '#7ee787' : undefined,
+          background: on ? 'rgba(46,160,67,0.12)' : 'rgba(127,127,127,0.10)',
+          border: on ? '1px solid rgba(46,160,67,0.42)' : '1px solid rgba(127,127,127,0.25)'
+        },
+        children: on ? 'On' : 'Off'
+      })
+    ]
+  })
+}
+
 function StrataChip({ ctx, showPane, hidePane }) {
   const [pollMs, setPollMs] = useState(POLL_MS)
   const status = useQuery({
@@ -508,28 +533,22 @@ function StrataChip({ ctx, showPane, hidePane }) {
       }),
       jsx(DropdownMenuContent, {
         align: 'end',
-        className: 'w-72',
+        className: 'w-64',
         children: [
-          jsx(SelectRow, {
+          jsx(ToggleRow, {
             key: 'autostart',
             icon: 'play',
             label: 'Load on pick',
-            value: String(autostart),
-            appliedValue: String(autostart),
-            options: onOffOptions,
-            onChange: pickToggle('autostart'),
-            single: true,
+            value: autostart,
+            onChange: (next) => pickToggle('autostart')(next ? 'true' : 'false'),
             title: 'Load the engine when a Strata model is picked in the Hermes model picker. Applies immediately.'
           }),
-          jsx(SelectRow, {
+          jsx(ToggleRow, {
             key: 'unload_on_switch',
             icon: 'debug-stop',
             label: 'Unload on switch',
-            value: String(state.unload_on_switch !== false),
-            appliedValue: String(state.unload_on_switch !== false),
-            options: onOffOptions,
-            onChange: pickToggle('unload_on_switch'),
-            single: true,
+            value: state.unload_on_switch !== false,
+            onChange: (next) => pickToggle('unload_on_switch')(next ? 'true' : 'false'),
             divider: true,
             title: 'Unload the resident model when the session that was using it switches to another model. Applies immediately.'
           }),
