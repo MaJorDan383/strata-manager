@@ -1314,6 +1314,12 @@ window.addEventListener('error', function (ev) {
 });
 window.__strataReport();
 window.addEventListener('load', window.__strataReport);
+// Open on Monitor (model / VRAM status), not Chat: the pane's job is to
+// show loads. Deferred to load: showTab touches chat UI state that is not
+// ready during parsing (a synchronous call here leaves Chat selected).
+window.addEventListener('load', function () {
+  try { if (typeof showTab === 'function') showTab('monitor'); } catch (e) {}
+});
 </script>
 """
 
