@@ -1317,6 +1317,27 @@ window.addEventListener('load', window.__strataReport);
 </script>
 """
 
+# Injected into the served index so the page frames correctly inside the
+# 360px right-sidebar pane (and the full-page route): the page sizes itself
+# from --viewport / 100dvh, which inside an Electron srcDoc iframe can
+# resolve against the outer window instead of the iframe, and its header
+# (24px brand, 62px tabs) overflows the pane. Height is pinned to the
+# iframe's own box and the header becomes a compact single row when narrow.
+_PANE_STYLE = """
+<style data-hermes-pane>
+html, body { height: 100% !important; }
+@media (max-width: 480px) {
+  .st-header { gap: 8px; padding: 6px 10px; flex-wrap: nowrap; }
+  .st-header__brand { font-size: 17px; }
+  .st-header__brand svg { width: 22px; height: 22px; }
+  .st-tabs { margin-inline-start: 0; gap: 2px; }
+  .st-tab { min-height: 36px; padding: 0 8px; }
+  .st-tab > span { display: none; }
+  #pill-text { display: none; }
+}
+</style>
+"""
+
 
 def _get_html(url: str, timeout: float = 5.0) -> str | None:
     req = urllib.request.Request(url, headers={"Accept": "text/html"})
@@ -1390,6 +1411,9 @@ def webui() -> Any:
         html = html[:end] + base + html[end:]
     else:
         html = base + html
+    if "</head>" in html.lower():
+        idx = html.lower().index("</head>")
+        html = html[:idx] + _PANE_STYLE + html[idx:]
     if "</body>" in html.lower():
         idx = html.lower().rindex("</body>")
         html = html[:idx] + _REPORTER + html[idx:]
