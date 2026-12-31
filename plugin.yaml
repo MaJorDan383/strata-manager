@@ -1,6 +1,6 @@
 name: strata-lifecycle
-version: "1.5.2"
-description: "Keep Strata's served model in the Hermes picker and start it on demand — headless (runtime start, no app spawned) by default, visible to the Strata app when opened later, or through the desktop app."
+version: "1.6.0"
+description: "Keep Strata's served model in the Hermes picker and start it on demand — headless only (strata runtime start, never the desktop app); the GUI sees the background model through its external API connection when it is opened later."
 license: "MIT"
 platforms: ["windows"]
 # Stdlib only (urllib, subprocess, threading, socket): declaring a pip dependency would

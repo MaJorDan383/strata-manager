@@ -92,18 +92,11 @@ START_BACKOFF_S = 120.0
 BOUND_UNHEALTHY_BACKOFF_S = 60.0
 # A CLI call is ~0.4 s; discovery is cached so it never runs per turn.
 PROFILE_TTL_S = 60.0
-#: The Strata desktop app's host port (strata_app.py / shell-prefs.mjs DEFAULT_PORT).
+#: The Strata desktop app's host port (shell-prefs.mjs DEFAULT_PORT). The plugin never
+#: loads through it; scans skip it because the gateway carries no engine /health.
 APP_HOST_PORT = 47831
-#: After the app accepts a load job, how long ``pre_api_request`` waits for the engine to
-#: answer through the app. The hook is abandoned at 30 s either way; a longer load keeps
-#: going behind it and the next turn finds the model resident.
-APP_LOAD_WAIT_S = 26.0
-#: How long to keep polling the app's state for a ready instance after its load job ends
-#: (off the turn path, in the worker thread).
-APP_READY_WAIT_S = 240.0
-#: How long a freshly spawned app has to bring its host API up before the start falls
-#: back to the headless path.
-APP_HOST_WAIT_S = 45.0
+#: Automatic unload when a session switches away from Strata is always on.
+UNLOAD_ON_SWITCH = True
 
 _STATE_LOCK = threading.Lock()
 _RUNTIME_LOCK = threading.Lock()
@@ -118,12 +111,7 @@ class _WatcherRetired(BaseException):
     reaching Python's unhandled-exception hook (which logged the old ``SystemExit`` as a
     gateway crash on every reload).
     """
-_LAST_APP_FAIL_AT = 0.0
 _START_IN_FLIGHT = False
-#: Set by ``_start_via_app``'s installed guard when it refuses a load job because the
-#: model is not installed. The headless fallback must then not start a *different* model
-#: and pretend the pick worked -- the turn should fail clearly instead.
-_APP_REFUSED_UNINSTALLED = False
 _SYNC_IN_FLIGHT = False
 _UNLOAD_IN_FLIGHT = False
 _PRELOAD_IN_FLIGHT = False
@@ -149,7 +137,6 @@ _HOME_CACHE: tuple[float, Path | None] | None = None
 _PROFILE_CACHE: tuple[float, str] | None = None
 _LAUNCHER = None
 _CATALOG = None
-_APP = None
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 _DESKTOP_APP_EXE = "strata-desktop.exe"
@@ -180,9 +167,6 @@ _OVERRIDE_NAME = "_settings_override.json"
 # The runtime-start child's own output. Strata's reason for refusing a start appears here
 # and nowhere else, so a failed autostart can explain itself instead of reporting a timeout.
 _START_LOG_NAME = "_strata_start.log"
-# The desktop app's stdout/stderr when the plugin launches it (a crashed host says why).
-_APP_LOG_NAME = "_strata_app.log"
-_HOST_LOG_NAME = "_strata_host.log"
 
 
 # ─────────────────────────── shared modules, by path ───────────────────────────
@@ -211,13 +195,6 @@ def _by_path(filename: str):
 
 def _launcher():
     return _by_path("strata_launch.py")
-
-
-def _app():
-    global _APP
-    if _APP is None:
-        _APP = _by_path("strata_app.py")
-    return _APP
 
 
 def _catalog_mod():
@@ -305,7 +282,7 @@ def _settings() -> dict:
         return dict(_SETTINGS_CACHE[1])
     out = _read_settings()
     override = _read_override()
-    for key in ("unload_on_switch", "autostart", "prefer_app"):
+    for key in ("autostart",):
         if key in override:
             out[key] = _as_bool(override[key], default=out[key])
     _SETTINGS_CACHE = (sig, out)
@@ -319,13 +296,10 @@ def _read_settings() -> dict:
         "key_env": DEFAULT_KEY_ENV,
         "autostart": True,
         "sync_models": True,
-        "unload_on_switch": True,
-        # Headless first: `strata runtime start` for the saved profile, no app spawned.
-        # The runtime writes Strata's own runtime/procs records, so when the desktop app
-        # is opened later its `strata_status` scan reports the loaded model under
-        # `external` (`/api/native`). True starts the model THROUGH the desktop app
-        # instead (minimized, tray-resident; its GUI then owns the instance).
-        "prefer_app": False,
+        # Loads are always headless: `strata runtime start` for the saved profile, no
+        # desktop app spawned. The runtime's own records make the loaded model visible
+        # to the Strata app when it is opened later (external server + the API
+        # connection the plugin registers in the GUI's model-providers.json).
         "profile": "",
         "provision_profile": DEFAULT_PROVISION_PROFILE,
         "strata_home": "",
@@ -341,7 +315,7 @@ def _read_settings() -> dict:
             for key in out:
                 if key in user and user[key] is not None:
                     out[key] = user[key]
-        for flag in ("autostart", "sync_models", "unload_on_switch", "prefer_app"):
+        for flag in ("autostart", "sync_models"):
             out[flag] = _as_bool(out[flag], default=True)
         # The provider block is the source of truth for the endpoint, so a user who
         # repointed providers.strata does not have to repoint the plugin too.
@@ -580,47 +554,26 @@ def _first_healthy(base_url: str, key: str, timeout: float = HEALTH_TIMEOUT_S,
     """The answering root among the candidates, as a ``.../v1`` base URL, or ``None``.
 
     Socket first so a closed port costs microseconds; only an open port pays the HTTP probe.
-    When several roots answer (the desktop app on 18500 with no model resident, a headless
-    ``runtime start`` on 8080 with the weights loaded), prefer the one whose ``/health``
-    reports ``loaded: true``: the app's idle endpoint must not hide the serving instance
-    from the chip or the unload path. Falls back to the first healthy root when none has a
-    model loaded yet, so cold-start polling keeps working.
+    When several roots answer (an idle engine on 18500, a headless ``runtime start`` on
+    8080 with the weights loaded), prefer the one whose ``/health`` reports ``loaded:
+    true`` so the serving instance is never hidden from the chip or the unload path. Falls
+    back to the first healthy root when none has a model loaded yet, so cold-start polling
+    keeps working.
 
     ``require_ready`` only accepts a truly resident model (used by the start waits);
     ``model`` filters candidates to the selected id, so an old model being swapped out
     is not mistaken for the newly selected one.
 
-    The app host (``47831``) is special: its ``/health`` is the SPA shell (HTML), not
-    Strata's JSON probe, so its health comes from its own ``/api/native`` surface via
-    ``strata_app.find_host`` / ``app_state`` instead -- and a ready instance there means
-    the host is serving with Hermes' own key already accepted.
+    The app gateway (``47831``) is skipped: its ``/health`` is the SPA shell (HTML),
+    not Strata's JSON probe, and the plugin never loads through the app host.
     """
     launcher = _launcher()
-    app_mod = _app()
     first_healthy: str | None = None
     for root in _endpoint_candidates(base_url):
         host, port = _host_port(root)
         if not launcher.port_open(host, port, 0.12):
             continue
         if port == APP_HOST_PORT:
-            # The app host answers on /api/native even when its engine was
-            # idle-unloaded. Only treat it as a serving root when it actually
-            # owns a ready/loading instance; otherwise skip it so the start
-            # path reloads the model through the app.
-            if app_mod.find_host(APP_HOST_PORT) is None:
-                continue
-            state = app_mod.app_state(root, timeout)
-            ready_inst = app_mod.ready_instance(state)
-            inst = ready_inst if ready_inst is not None else app_mod.resident_instance(state)
-            if inst is None or (require_ready and ready_inst is None):
-                continue
-            if model and not _instance_model_matches(inst, model):
-                continue
-            candidate = root.rstrip("/") + "/v1"
-            if first_healthy is None:
-                first_healthy = candidate
-            if ready_inst is not None:
-                return candidate
             continue
         health = _health(root, "", timeout)
         if health is None:
@@ -635,32 +588,6 @@ def _first_healthy(base_url: str, key: str, timeout: float = HEALTH_TIMEOUT_S,
         if not require_ready and first_healthy is None:
             first_healthy = candidate
     return first_healthy
-
-
-def _app_host_idle(base_url: str, key: str, timeout: float = 1.5) -> str | None:
-    """The app host when it runs but has no resident model (idle-unloaded or stopped).
-
-    The app's own control plane stays up (its host answers on ``/api/native``) even when
-    the data plane stopped, so "host answers" is not "model loaded". Returns the host root
-    when there is *no ready and no loading* instance -- i.e. the app has stopped the idle
-    engine and the plugin must ask it to load again -- else None. This is what stops the
-    plugin from leaving a request hanging on a dead engine port.
-    """
-    root = _app_host()
-    if root is None:
-        return None
-    state = _app().app_state(root, timeout)
-    if isinstance(state, dict) and "instances" in state and not state.get("instances"):
-        return root                     # app host up, valid empty state: engine stopped
-    if app_ready_or_loading(state):
-        return None
-    return root
-
-
-def app_ready_or_loading(state: dict) -> bool:
-    """True when the app owns a ready or in-progress instance (no idle stop pending)."""
-    return _app().ready_instance(state) is not None or \
-        _app().resident_instance(state) is not None
 
 
 def _adopt_endpoint(found: str, provider: str) -> str:
@@ -702,23 +629,14 @@ def _adopt_endpoint(found: str, provider: str) -> str:
 
 
 def _discover_endpoint(base_url: str, key: str) -> tuple[str, dict] | None:
-    """Find the Strata server on a nearby port. Returns ``(root, health)`` or ``None``.
+    """Find the Strata engine on a nearby port. Returns ``(root, health)`` or ``None``.
 
-    The app gateway has no Strata ``/health`` route: its /health is the SPA shell. For
-    that root, build the health summary from the app's native state and installed config;
-    engine roots retain the normal JSON /health verification.
+    Only engine roots count: the app gateway (47831) has no Strata ``/health`` route
+    (its /health is the SPA shell), so it is skipped by the candidate scan.
     """
     found = _first_healthy(base_url, key)
     if not found:
         return None
-    if _host_port(found)[1] == APP_HOST_PORT:
-        state = _app().app_state(_api_root(found))
-        inst = _app().ready_instance(state) or _app().resident_instance(state)
-        if inst is None:
-            return None
-        return _api_root(found), {"service": "strata", "model": str(inst.get("model") or ""),
-                                  "loaded": str(inst.get("phase") or "").lower() != "unloaded",
-                                  "max_context": int(inst.get("context") or 0)}
     health = _health(found, "")
     return (_api_root(found), health) if health is not None else None
 
@@ -959,36 +877,6 @@ def _wait_health(base_url: str, key: str, deadline_s: float,
         time.sleep(0.5)
 
 
-def _app_host() -> str | None:
-    """The running desktop app's host root, or None (cheap probe, cached 3 s)."""
-    return _app().find_host(APP_HOST_PORT)
-
-
-def _default_model_for_start(base_url: str, key: str) -> str:
-    """The model id to ask the app to load, in order of preference.
-
-    The provider's configured model first (what Hermes will request), then the app's own
-    last-loaded model (its auto-load choice, from its native-host.json or its host API),
-    then its first installed model. Empty when nothing names a model -- the caller then
-    logs and falls back.
-    """
-    configured = str(_settings().get("model") or "").strip()
-    if configured:
-        return configured
-    # The app's own choice: read it through the launcher so a redirected Strata profile
-    # uses the same state as the rest of profile discovery.
-    model = _last_loaded_model()
-    if model:
-        return model
-    root = _app_host()
-    if root is not None:
-        state = _app().app_state(root)
-        installed = _app().installed_ids(state)
-        if installed:
-            return installed[0]
-    return ""
-
-
 def _instance_model_id(inst: object) -> str:
     """The model id an app instance (``/api/native``) serves: its API id, else its model."""
     if not isinstance(inst, dict):
@@ -1014,134 +902,6 @@ def _instance_model_matches(inst: object, model: str) -> bool:
     ids = {str(inst.get(k) or "").strip().lower()
            for k in ("apiModelId", "model") if str(inst.get(k) or "").strip()}
     return not ids or want in ids
-
-
-def _restart_app_host() -> str:
-    """Replace a strict (shell-owned) host with a plugin-owned non-strict one.
-
-    Only one host can hold the profile's chat store, so the shell must go
-    first; its host dies with it. Returns the new root or ``""``. When the
-    desktop app is open, its host belongs to the person: never kill it --
-    the load reports the refusal instead.
-    """
-    if _desktop_app_pid() > 0:
-        return ""
-    launcher = _launcher()
-    launcher.kill_desktop_app()
-    time.sleep(1.0)
-    ok, _error = launcher.spawn_host(_strata_home(), log_path=_PLUGIN_DIR / _HOST_LOG_NAME)
-    if not ok:
-        return ""
-    deadline = time.monotonic() + APP_HOST_WAIT_S
-    while time.monotonic() < deadline:
-        root = _app_host()
-        if root is not None:
-            return root
-        time.sleep(0.5)
-    return ""
-
-
-def _start_via_app(home: Path | None, model: str) -> bool:
-    """Make the desktop app load ``model``, returning False when the app cannot.
-
-    Order of operations, all through the app's own host API (``strata_app.py``):
-
-    1. App already running? If not, spawn it without activation (``SW_SHOWMINNOACTIVE``:
-       nothing raised, focus untouched) and immediately close its window to the tray
-       (``WM_CLOSE``, when ``tray: true`` in ``shell-prefs.json``), then wait for its host
-       to answer. The app ends up tray-only -- no taskbar window.
-    2. A headless server the app did not start would make its load refuse ("already
-       running outside this UI"): if the app reports one AND no healthy engine answers,
-       clear it with ``strata runtime cleanup`` (owner-verified, ends only what Strata
-       recorded).
-    3. POST the load job, then wait briefly for the ready instance.
-
-    The app is then the launcher of record: its GUI, tray and Unload/Stop buttons manage
-    the instance it owns (``--die-with-pid``), so nothing is ever "invisible" to it.
-    """
-    app = _app()
-    global _APP_REFUSED_UNINSTALLED
-    _APP_REFUSED_UNINSTALLED = False
-    root = _app_host()
-    if root is None:
-        # Start the host plugin-owned (non-strict): a shell-started host answers
-        # every external POST ``403 bad-token`` (its window token is unreachable),
-        # so loads never start. The shell is not spawned here -- it owns its own
-        # host and would crash on the profile's chat-store lock.
-        ok, error = _launcher().spawn_host(home, log_path=_PLUGIN_DIR / _HOST_LOG_NAME)
-        if not ok:
-            logger.warning("strata-lifecycle: could not launch the Strata app host: %s", error)
-            return False
-        deadline = time.monotonic() + APP_HOST_WAIT_S
-        while time.monotonic() < deadline:
-            root = _app_host()
-            if root is not None:
-                break
-            time.sleep(0.5)
-        if root is None:
-            logger.warning("strata-lifecycle: the Strata app host did not answer within %.0fs",
-                           APP_HOST_WAIT_S)
-            return False
-        logger.info("strata-lifecycle: Strata app host is up on %s", root)
-
-    state = app.app_state(root)
-    ready = app.ready_instance(state)
-    if ready is not None:
-        if _instance_model_matches(ready, model):
-            return True                               # the app already has the model ready
-        logger.info("strata-lifecycle: the app has %s ready; loading %s instead",
-                    _instance_model_id(ready), model)
-
-    # A headless instance blocks the app's load only when it still holds the ports: if no
-    # healthy engine answers anywhere, a stale record is all that is left -- clear it.
-    if app.external_running(state) and _first_healthy(
-            str(_settings().get("base_url") or DEFAULT_BASE_URL),
-            _api_key(str(_settings().get("key_env") or DEFAULT_KEY_ENV))) is None:
-        logger.info("strata-lifecycle: clearing a headless Strata record the app reports")
-        ok, payload = _launcher().run_cli_json(home, ["runtime", "cleanup", "--output", "json"],
-                                               timeout=120.0)
-        if not ok:
-            logger.warning("strata-lifecycle: runtime cleanup refused: %s", payload)
-        state = app.app_state(root)
-
-    resident = app.resident_instance(state)
-    if resident is not None and _instance_model_matches(resident, model):
-        return True                                   # already loading; the app owns it now
-
-    if not model:
-        logger.warning("strata-lifecycle: the app is up but no model id is known to load")
-        return False
-    # Never submit a load job the app will reject: a model that isn't installed (and
-    # isn't already being loaded/served) can never become ready, so asking would only
-    # dump a failing job into the app and burn the turn's wait budget. The app itself
-    # would refuse it -- we just fail fast and let the backoff stop the retry loop.
-    installed = app.installed_ids(state)
-    already = any(_instance_model_matches(inst, model)
-                  for inst in (app.ready_instance(state), app.resident_instance(state))
-                  if inst is not None)
-    # Only refuse when we can confirm the model is not installed: a positive installed
-    # list that excludes it means the app will reject the job (it does: "not installed").
-    # An empty/unknown list means we can't confirm either way — proceed as before so the
-    # app itself decides (and a model already being served/loaded keeps the start).
-    if installed and model not in installed and not already:
-        logger.warning("strata-lifecycle: %s is not installed in Strata; refusing to submit a load job", model)
-        _APP_REFUSED_UNINSTALLED = True
-        return False
-    code, payload = app.load_model(root, model, restart_host=_restart_app_host)
-    if code not in (200, 202):
-        logger.warning("strata-lifecycle: the app refused the load job (HTTP %s: %s)",
-                       code or "no answer", payload)
-        return False
-    logger.info("strata-lifecycle: the Strata app accepted the load of %s", model)
-    return True
-
-
-def _wait_app_ready(deadline_s: float) -> dict | None:
-    """The app's ready instance, or None after ``deadline_s`` (polls its host)."""
-    root = _app_host()
-    if root is None:
-        return None
-    return _app().wait_ready(root, deadline_s, poll_s=1.0)
 
 
 def _start_server(home: Path | None, profile: str) -> bool:
@@ -1185,7 +945,6 @@ def _register_gui_connection(base_url: str, key: str, model: str = "") -> None:
     now = time.monotonic()
     if now - _GUI_REGISTER_AT < 30.0:
         return
-    _GUI_REGISTER_AT = now
     try:
         health = _health(base_url, key, timeout=2.0) or {}
         served = str(model or health.get("model") or "").strip()
@@ -1199,6 +958,9 @@ def _register_gui_connection(base_url: str, key: str, model: str = "") -> None:
                 ctx = 0
             if ctx:
                 break
+        # Only burn the throttle window on a registration that could happen: a probe
+        # that failed or found no model must not delay the next attempt by 30 s.
+        _GUI_REGISTER_AT = time.monotonic()
         _launcher().register_gui_connection(base_url, key, served, ctx)
     except Exception:  # health: allow BLE001 -- a GUI hint must never break a turn
         logger.debug("strata-lifecycle: could not register the GUI connection",
@@ -1212,62 +974,38 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     the model Hermes just selected); empty keeps the configured provider model.
 
     Returns the base URL that actually answers (``None`` on failure). The answer can be on
-    another port than the configured one: the app serves 18500+, a headless
-    ``runtime start`` serves whatever port the run config names (8080 for a CLI-installed
-    model). In that case the provider row is repointed so the next turn goes straight there.
+    another port than the configured one: a headless ``runtime start`` serves whatever
+    port the saved profile names (18500 here; 8080 for a CLI-installed default). In that
+    case the provider row is repointed so the next turn goes straight there.
 
-    With ``prefer_app`` off (the default) the start is headless: ``strata runtime
-    start`` for the discovered profile, no desktop app spawned. The runtime's own
-    records make the loaded model visible to the Strata app when it is opened later
-    (its ``strata_status`` scan -> ``/api/native`` ``external``). With ``prefer_app``
-    on, the start goes THROUGH the desktop app first (``_start_via_app``): the app
-    loads the model itself, parked in the tray so its GUI always shows the instance.
-    The headless ``runtime start`` remains the fallback (app missing, host API dead,
-    app refused) and the only path when ``prefer_app`` is off.
+    The start is always headless: ``strata runtime start`` for the discovered profile,
+    never a spawn of the desktop app. The runtime's own records make the loaded model
+    visible to the Strata app when it is opened later (an external server plus the API
+    connection the plugin registers in the GUI's model-providers.json).
     """
     global _LAST_FAILED_START, _START_IN_FLIGHT, _LAST_START_ERROR, _LAST_START_AT
-    global _BOUND_UNHEALTHY_UNTIL, _LAST_APP_FAIL_AT, _APP_REFUSED_UNINSTALLED
+    global _BOUND_UNHEALTHY_UNTIL
     provider = str(_settings().get("provider") or DEFAULT_PROVIDER)
-
-    # The app host can remain up after it idle-unloads the engine. Its engine port may
-    # still answer /health with `loaded:false`, and _first_healthy deliberately has a
-    # cold-start fallback for headless servers. But in the app-owned case, that is NOT a
-    # usable model: force the app-load path below instead of returning the stale engine
-    # endpoint and letting the inference request fail with "model is not loaded".
-    idle_app_root = None
-    if _settings().get("prefer_app") is not False:
-        idle_app_root = _app_host_idle(base_url, key)
 
     found = _first_healthy(base_url, key)
     # The selected main model can differ from the one the server already serves
     # (another Strata model picked in Hermes): a healthy endpoint is then not enough --
-    # ask the app to load the selected model instead of adopting the old one. Check the
-    # engine path too: with the default provider base_url on 18500 the old engine wins
-    # the candidate scan before the app host is even considered.
+    # start the selected model instead of adopting the old one. ``/health`` reports the
+    # server's ``svc.model`` whether or not the weights are resident, so a mismatch is a
+    # mismatch either way: an idle engine pinned to the old model would answer the turn
+    # with 404 model_not_found instead of serving the picked one.
     stale_model = ""
     if found and model:
-        _found_host, found_port = _host_port(found)
-        if found_port == APP_HOST_PORT:
-            state = _app().app_state(_api_root(found), timeout=1.5)
-            inst = _app().ready_instance(state) or _app().resident_instance(state)
-            served = _instance_model_id(inst)
-            if not _instance_model_matches(inst, model):
-                stale_model = served
-                logger.info("strata-lifecycle: the app serves %s, not the selected %s; "
-                            "starting %s instead", served, model, model)
-        else:
-            health = _health(_api_root(found), "", timeout=1.0) or {}
-            served = str(health.get("model") or "").strip()
-            if (health.get("loaded") and served
-                    and served.lower() != model.strip().lower()):
-                stale_model = served
-                logger.info("strata-lifecycle: the engine serves %s, not the selected %s; "
-                            "starting %s instead", served, model, model)
+        health = _health(_api_root(found), "", timeout=1.0) or {}
+        served = str(health.get("model") or "").strip()
+        if served and served.lower() != model.strip().lower():
+            stale_model = served
+            logger.info("strata-lifecycle: the engine serves %s, not the selected %s; "
+                        "starting %s instead", served, model, model)
 
-    if found and idle_app_root is None and not stale_model:
+    if found and not stale_model:
         with _STATE_LOCK:
             _LAST_FAILED_START = 0.0
-            _LAST_APP_FAIL_AT = 0.0
         _BOUND_UNHEALTHY_UNTIL = 0.0
         # A server that answers now supersedes any earlier failed start: without
         # this the chip's diagnostics kept showing the old error (and
@@ -1281,14 +1019,10 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     host, port = _host_port(base_url)
     launcher = _launcher()
 
-    # App host up but its engine was idle-stopped: the port is open and /health is the
-    # SPA shell, so the generic "bound but unhealthy" backoff below would wrongly block
-    # the reload. Detect this specific state and load through the app instead.
-    # The app host port itself is never a "bound engine": with prefer_app off it may be
-    # open (the user opened the app, or it is tray-resident) while nothing is loaded,
-    # and that must not block the headless start below -- the app host is not the
-    # engine the runtime start would use.
-    if idle_app_root is None and not stale_model and port != APP_HOST_PORT \
+    # The app gateway port is never an engine port: when the configured URL points at
+    # 47831 (the SPA host), do not treat it as a bound engine and wait on its HTML
+    # /health -- fall straight through to the headless profile start below.
+    if not stale_model and port != APP_HOST_PORT \
             and launcher.port_open(host, port):
         # A foreign server answering /health with a different ``service`` (Basalt
         # on 8080) is not a Strata mid-boot: waiting for it burns the hook and
@@ -1308,7 +1042,6 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
             if found:
                 with _STATE_LOCK:
                     _LAST_FAILED_START = 0.0
-                    _LAST_APP_FAIL_AT = 0.0
                 _BOUND_UNHEALTHY_UNTIL = 0.0
                 _LAST_START_ERROR = ""
                 _publish_runtime(server_up=True, last_start_error="")
@@ -1323,66 +1056,6 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
 
     home = _strata_home()
     profile = _discover_profile(home, model=model)
-
-    # The installed guard (in _start_via_app) sets this when the pick is uninstalled; the
-    # check below must see only this turn's refusal, never a stale one from the last turn.
-    _APP_REFUSED_UNINSTALLED = False
-
-    # The app-first path: model through the desktop app (GUI-visible, tray). Anything the
-    # app loads serves on the app's engine port (18500+), so adopt whichever candidate
-    # answers -- the wait is bounded by the hook budget; a longer load finishes behind it.
-    # App failures gate the APP path only (their own backoff): the headless fallback below
-    # still runs this turn, so a broken app never blocks the model.
-    if idle_app_root is not None or _settings().get("prefer_app") is not False:
-        with _STATE_LOCK:
-            start_app = (not _START_IN_FLIGHT
-                         and (not _LAST_APP_FAIL_AT
-                              or (time.monotonic() - _LAST_APP_FAIL_AT) >= START_BACKOFF_S))
-            if start_app:
-                _START_IN_FLIGHT = True
-        if start_app:
-            try:
-                model = str(model or "").strip() or str(_settings().get("model") or "") or \
-                    _default_model_for_start(base_url, key)
-                if _start_via_app(home, model):
-                    found = _wait_health(base_url, key, APP_LOAD_WAIT_S, model=model)
-                    if found:
-                        with _STATE_LOCK:
-                            _LAST_FAILED_START = 0.0
-                            _LAST_APP_FAIL_AT = 0.0
-                        _LAST_START_ERROR = ""
-                        _publish_runtime(server_up=True, last_start_error="")
-                        logger.info("strata-lifecycle: Strata (app) is up on %s", found)
-                        return _adopt_endpoint(found, provider)
-                    # The load job may still be running (big model): report the app as
-                    # launcher and let the load finish behind the hook, like headless.
-                    if _app_host() is not None and _app().resident_instance(
-                            _app().app_state(_app_host())) is not None:
-                        _publish_runtime(server_up=True, last_start_error="",
-                                         last_spawn_at=time.time())
-                        logger.info("strata-lifecycle: the app is still loading %s; "
-                                    "the start continues behind the hook", model)
-                        return None
-                # The app could not start it (missing exe, refused job): remember so the
-                # next turns skip the app wait, and let headless try immediately.
-                with _STATE_LOCK:
-                    _LAST_APP_FAIL_AT = time.monotonic()
-            except Exception:  # health: allow BLE001 -- app path must not break the turn
-                logger.warning("strata-lifecycle: app-driven start failed", exc_info=True)
-                with _STATE_LOCK:
-                    _LAST_APP_FAIL_AT = time.monotonic()
-            finally:
-                with _STATE_LOCK:
-                    _START_IN_FLIGHT = False
-
-    # The installed guard refused: the picked model is not installed, so a headless start
-    # would load a *different* model (the profile's) and the turn would still 404 on the
-    # pick. Fail this turn instead of pretending -- the pick needs installing in Strata.
-    if _APP_REFUSED_UNINSTALLED:
-        _APP_REFUSED_UNINSTALLED = False
-        logger.info("strata-lifecycle: %s is not installed; not loading a different model "
-                    "headless", model)
-        return None
 
     with _STATE_LOCK:
         if _START_IN_FLIGHT:
@@ -1410,7 +1083,6 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     if found:
         with _STATE_LOCK:
             _LAST_FAILED_START = 0.0
-            _LAST_APP_FAIL_AT = 0.0
         _LAST_START_ERROR = ""
         _publish_runtime(server_up=True, last_start_error="")
         logger.info("strata-lifecycle: Strata is up on %s", found)
@@ -1649,48 +1321,11 @@ def _desktop_app_pid() -> int:
 
 
 def _unload_resident(base_url: str, key: str) -> bool:
-    """Free the served model's VRAM. Returns True when freed.
+    """Free the served model's VRAM via the engine's own route. Returns True when freed.
 
-    With ``prefer_app`` and the app running, the unload goes through the app
-    (``/api/native/instances/<id>/unload`` first, its general unload second): the app owns
-    instances it started (``--die-with-pid``), so its records stay consistent and its GUI
-    immediately reflects the freed VRAM. A raw engine-level ``/v1/unload`` would leave the
-    app believing the engine is still up until its poll marks it lost.
-
-    Headless (app absent, ``prefer_app`` off): the engine's own route.
     Strata answers 409 (``ModelBusy``) while a request is running or queued: that is a
     refusal, not a failure, and the caller must not treat it as one.
     """
-    app = _app()
-    if _settings().get("prefer_app") is not False:
-        root = app.find_host(APP_HOST_PORT)
-        if root is not None:
-            state = app.app_state(root)
-            inst = app.ready_instance(state) or app.resident_instance(state)
-            if inst is not None and inst.get("id"):
-                status, _payload = app.unload_instance(root, str(inst["id"]),
-                                                       timeout=UNLOAD_TIMEOUT_S)
-                if status == 200:
-                    logger.info("strata-lifecycle: the app unloaded %s (instance %s)",
-                                inst.get("model") or "?", inst.get("id"))
-                    _publish_runtime(last_unload_at=time.time(), model="")
-                    return True
-                logger.debug("strata-lifecycle: the app's instance unload answered %s", status)
-                if status == 409:
-                    logger.info("strata-lifecycle: unload refused -- a request is running")
-                    return False
-            status, _payload = app.unload_any(root, timeout=UNLOAD_TIMEOUT_S)
-            if status == 200:
-                logger.info("strata-lifecycle: the app's general unload succeeded")
-                _publish_runtime(last_unload_at=time.time(), model="")
-                return True
-            if status == 409:
-                logger.info("strata-lifecycle: unload refused -- a request is running")
-                return False
-            logger.debug("strata-lifecycle: the app's general unload answered %s; "
-                         "falling back to the engine route", status)
-        # App absent: fall through to the engine route (a headless instance may serve).
-
     status, body = _post_json(f"{_api_root(base_url)}/v1/unload", key, {}, UNLOAD_TIMEOUT_S)
     if status == 200:
         state = body.get("status") if isinstance(body, dict) else ""
@@ -1715,12 +1350,10 @@ def _schedule_unload(base_url: str, key: str) -> None:
     def _run() -> None:
         global _UNLOAD_IN_FLIGHT
         try:
-            # With the app-first design the app running is the NORMAL state: its own
-            # routes keep its records consistent, so the automatic unload goes through
-            # the app instead of being blocked. The old guard (app running -> never
-            # unload) remains only for the headless path, where an unprompted eviction
-            # would interrupt a conversation in the app.
-            if _settings().get("prefer_app") is False and _desktop_app_pid():
+            # The Strata desktop app may be open and using the same engine through its
+            # external API connection: an unprompted eviction would interrupt a chat in
+            # the GUI, so skip the automatic unload while the app process is alive.
+            if _desktop_app_pid():
                 logger.debug("strata-lifecycle: desktop app is running; not unloading")
             else:
                 live = _first_healthy(base_url, key) or base_url
@@ -1905,7 +1538,7 @@ def on_pre_api_request(**kwargs) -> None:
             # a mid-turn fallback cannot yank the model the same turn is about to retry on)
             # AND this session is the one that had Strata in use. Changing the provider in
             # another session or chat must not evict the model that session still uses.
-            if settings.get("unload_on_switch") is not False and turn_id and session_id:
+            if UNLOAD_ON_SWITCH and turn_id and session_id:
                 fire = False
                 with _STATE_LOCK:
                     if (not _TURN_SAW_STRATA.get(turn_id, False)
@@ -2050,7 +1683,7 @@ def _spawn_preload(model: str) -> None:
     """Queue *model* for loading; a newer selection replaces an older unstarted one.
 
     A selection can arrive while the previous load is still starting (ensure_running
-    can wait up to APP_LOAD_WAIT_S). Returning early on the in-flight guard would drop
+    can wait up to HEALTH_DEADLINE_S). Returning early on the in-flight guard would drop
     it, so the latest selection is remembered and the worker loads it next.
     """
     global _PRELOAD_DESIRED, _PRELOAD_IN_FLIGHT
@@ -2070,7 +1703,7 @@ def _spawn_preload(model: str) -> None:
 
 
 def _preload_one(model: str) -> None:
-    """Start Strata (app first) and load *model*; raises nothing to the worker loop."""
+    """Start the headless runtime and load *model*; raises nothing to the worker loop."""
     try:
         settings = _settings()
         if settings.get("autostart") is False:

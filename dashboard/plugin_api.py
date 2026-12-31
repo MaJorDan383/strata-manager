@@ -11,7 +11,7 @@ Routes
 - ``GET  /status``    backend liveness, served model, ownership, catalog, diagnostics
 - ``POST /load``      load the model now (starts the saved profile first if nothing serves)
 - ``POST /unload``    free VRAM now (Strata answers 409 while a request is running)
-- ``POST /settings``  toggle ``unload_on_switch`` / ``autostart``
+- ``POST /settings``  toggle ``autostart``
 
 Design notes that matter:
 
@@ -77,11 +77,8 @@ _SETTINGS_AT = 0.0
 _SETTINGS_TTL = 2.0
 _APP_PID_CACHE: tuple[float, int] = (0.0, 0)
 _APP_PID_TTL = 10.0
-_APP_STATE_CACHE: tuple[float, str, dict] | None = None   # (when, root, state)
-_APP_STATE_TTL = 1.5
 _LAUNCHER = None
 _CATALOG = None
-_APP = None
 
 
 # ── shared modules, by path (the dashboard may not import the plugin package) ──
@@ -92,8 +89,8 @@ def _module(filename: str):
 
     Do not reuse ``sys.modules[name]``: the gateway keeps the first copy a remount
     ever imported, so a dashboard-API remount after editing ``strata_launch.py`` or
-    ``strata_app.py`` would keep running the old readiness checks. Callers cache the
-    returned object for their own lifetime (``_LAUNCHER``, ``_APP``, ...).
+    ``strata_catalog.py`` would keep running the old code. Callers cache the
+    returned object for their own lifetime (``_LAUNCHER``, ``_CATALOG``, ...).
     """
     path = _PLUGIN_DIR / filename
     name = "strata_lifecycle_dash_" + filename[:-3]
@@ -119,29 +116,6 @@ def _catalog_mod():
     if _CATALOG is None:
         _CATALOG = _module("strata_catalog.py")
     return _CATALOG
-
-
-def _app_mod():
-    global _APP
-    if _APP is None:
-        _APP = _module("strata_app.py")
-    return _APP
-
-
-def _app_state(fresh: bool = False) -> tuple[str, dict]:
-    """``(root, state)`` of the desktop app's host, or ``("", {})``. Cached 1.5 s."""
-    global _APP_STATE_CACHE
-    now = time.monotonic()
-    if not fresh and _APP_STATE_CACHE is not None and (now - _APP_STATE_CACHE[0]) < _APP_STATE_TTL:
-        return _APP_STATE_CACHE[1], _APP_STATE_CACHE[2]
-    app = _app_mod()
-    # The desktop shell moves its host to the next free port when 47831 is occupied.
-    # Use the shared readiness scan so the dashboard sees the same host as the agent half.
-    port = _launcher().app_host_ready_port()
-    root = app.find_host(port) if port else None
-    state = app.app_state(root, _PROBE_TIMEOUT) if root else {}
-    _APP_STATE_CACHE = (now, root or "", state if isinstance(state, dict) else {})
-    return _APP_STATE_CACHE[1], _APP_STATE_CACHE[2]
 
 
 # ── small helpers ────────────────────────────────────────────────────────────
@@ -211,11 +185,8 @@ def _settings() -> dict:
     if _SETTINGS_CACHE is not None and (now - _SETTINGS_AT) < _SETTINGS_TTL:
         return dict(_SETTINGS_CACHE)
     out = {"provider": "strata", "base_url": _DEFAULT_BASE_URL, "key_env": _DEFAULT_KEY_ENV,
-           "autostart": True, "sync_models": True, "unload_on_switch": True,
-           # Headless first (see the agent half): no app spawned on load; the app sees
-           # the loaded model via its `external` scan when opened later.
-           "prefer_app": False, "profile": "", "provision_profile": "hermes",
-           "strata_home": ""}
+           "autostart": True, "sync_models": True, "profile": "",
+           "provision_profile": "hermes", "strata_home": ""}
     cfg = _load_config()
     entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(_PLUGIN_ID) or {}
     user = entry.get("settings") if isinstance(entry, dict) else None
@@ -223,14 +194,14 @@ def _settings() -> dict:
         for key in out:
             if key in user and user[key] is not None:
                 out[key] = user[key]
-    for flag in ("autostart", "sync_models", "unload_on_switch", "prefer_app"):
+    for flag in ("autostart", "sync_models"):
         out[flag] = _as_bool(out[flag], True)
     prov = (cfg.get("providers") or {}).get(out["provider"]) or {}
     if isinstance(prov, dict):
         out["base_url"] = str(prov.get("base_url") or out["base_url"])
         out["key_env"] = str(prov.get("key_env") or out["key_env"])
     override = _read_json_file(_PLUGIN_DIR / _OVERRIDE_NAME)
-    for flag in ("unload_on_switch", "autostart", "prefer_app"):
+    for flag in ("autostart",):
         if flag in override:
             out[flag] = _as_bool(override[flag], out[flag])
     _SETTINGS_CACHE, _SETTINGS_AT = out, now
@@ -386,13 +357,9 @@ def _live_root(configured_root: str, key: str, strict: bool = False) -> str | No
     reports ``loaded: true`` so the chip never reports idle while Hermes' own instance
     serves. Falls back to the first healthy root when nothing is loaded yet.
 
-    The app host (``47831``) is special: its ``/health`` is the SPA shell (HTML), not
-    Strata's JSON probe, so its health comes from its own ``/api/native`` surface via
-    ``strata_app.find_host`` / ``app_state`` instead -- and a ready instance there means
-    the host is serving with Hermes' own key already accepted.
+    The app host (``47831``) is skipped: it is a gateway, never an engine root.
     """
     launcher = _launcher()
-    app_mod = _app_mod()
     first_healthy: str | None = None
     for cand in _candidate_roots(configured_root):
         parsed = urllib.parse.urlparse(cand)
@@ -409,22 +376,10 @@ def _live_root(configured_root: str, key: str, strict: bool = False) -> str | No
             host_l = host.lower()
             local = host_l in ("localhost", "::1") or host_l.startswith("127.")
             port = 18500 if local else 80
+        if port == _APP_HOST_PORT:
+            continue             # the app host is a gateway, never a load target
         if not launcher.port_open(host, port, 0.12):
             continue
-        if port == _APP_HOST_PORT:
-            if strict:
-                continue             # the app host is a gateway, never a load target
-            if app_mod.find_host(_APP_HOST_PORT) is None:
-                continue
-            state = app_mod.app_state(cand, _HEALTH_TIMEOUT)
-            root = cand.rstrip("/")
-            if first_healthy is None:
-                first_healthy = root
-            if app_mod.ready_instance(state) is not None:
-                return root
-            if app_mod.resident_instance(state) is not None:
-                return root
-            continue                 # idle app host: keep looking for a loaded engine
         # No key for the health probe: verify the service before attaching the key.
         health = _health(cand, "", _HEALTH_TIMEOUT)
         if health is None:
@@ -530,17 +485,6 @@ def _desktop_app_pid(fresh: bool = False) -> int:
     return pid
 
 
-def _instance_model_id(inst: object) -> str:
-    """The API id an app instance serves: ``apiModelId`` when present, else ``model``."""
-    if not isinstance(inst, dict):
-        return ""
-    for key in ("apiModelId", "model"):
-        value = str(inst.get(key) or "").strip()
-        if value:
-            return value
-    return ""
-
-
 def _served_state(root: str, key: str) -> tuple[bool, str, int, dict]:
     """``(loaded, model, context, status)`` from ``/v1/status``; empty on failure.
 
@@ -549,25 +493,9 @@ def _served_state(root: str, key: str) -> tuple[bool, str, int, dict]:
     Falling back to it keeps the chip from reporting "idle" at the exact
     moment the model becomes resident.
 
-    The app host (``47831``) has no ``/v1/status`` (verified: "No route for
-    GET /v1/status") and its ``/health`` is the SPA shell, so the app's own
-    instance list (``/api/native``) is the source there -- that also proves the
-    key Hermes uses is accepted, since the gateway only proxies to it when a
-    ready instance exists.
+    The app host (``47831``) has no ``/v1/status`` and its ``/health`` is the SPA
+    shell, and ``_live_root`` never selects it.
     """
-    parsed_root = urllib.parse.urlparse(root)
-    if _url_port(parsed_root, 0) == _APP_HOST_PORT:
-        app = _app_mod()
-        root_only = root.rstrip("/")
-        state = app.app_state(root_only, _PROBE_TIMEOUT)
-        loaded = app.ready_instance(state) is not None
-        inst = app.ready_instance(state) or app.resident_instance(state)
-        if inst is None:
-            return False, "", 0, {}
-        ctx = inst.get("context")
-        if not isinstance(ctx, int) or isinstance(ctx, bool) or ctx <= 0:
-            ctx = 0
-        return loaded, _instance_model_id(inst), ctx, {"app_instance": inst}
     state = _json(f"{root}/v1/status", key, _STATE_TIMEOUT)
     if not isinstance(state, dict):
         health = _health(root, "", _HEALTH_TIMEOUT)
@@ -770,8 +698,6 @@ def status() -> dict:
         "app_pid": app_pid,
         "app_owned": bool(app_pid),
         "can_unload": bool(up and loaded),
-        "unload_on_switch": bool(settings["unload_on_switch"]),
-        "prefer_app": _as_bool(settings.get("prefer_app"), False),
         "default_model": default_model,
         "configured_model": configured_model,
         "default_stale": default_stale,
@@ -811,36 +737,7 @@ def unload(body: _UnloadBody | None = None) -> Any:
                 "note": "backend is not running"}
     root = live
 
-    # The app owns instances it started: unload through the app so its GUI/records stay
-    # consistent (an engine-level unload would leave the app believing the engine is up
-    # until its poll marks it lost). Falls back to the engine route when the app has no
-    # instance (a headless server is serving).
-    app = _app_mod()
-    app_root, app_state = _app_state(fresh=True)
     wanted = str((body.model if body else "") or "").strip()
-    if app_root:
-        inst = app.ready_instance(app_state) or app.resident_instance(app_state)
-        if inst is not None and inst.get("id"):
-            inst_model = _instance_model_id(inst)
-            if wanted and inst_model and wanted != inst_model:
-                # The row asked for another model; never take down the one that is resident.
-                return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
-                        "note": f"{wanted} is not resident"}
-            code, payload = app.unload_instance(app_root, str(inst["id"]), _UNLOAD_TIMEOUT)
-            if code == 200:
-                return {"ok": True, "unloaded": [inst_model or "model"],
-                        "app_owned": bool(app_pid),
-                        "status": (payload or {}).get("status")
-                        if isinstance(payload, dict) else None}
-            if code == 409:
-                return {"ok": False, "unloaded": [], "app_owned": bool(app_pid),
-                        "error": "a request is running or queued; Strata refused to unload"}
-            if code == 0:
-                return {"ok": False, "unloaded": [], "app_owned": bool(app_pid),
-                        "error": "Strata did not answer the unload"}
-            return {"ok": False, "unloaded": [], "app_owned": bool(app_pid),
-                    "error": f"unload answered HTTP {code}"}
-
     loaded, model, _ctx, _state = _served_state(root, key)
     if wanted and model and wanted != model:
         # Not a failure: the row's action is stateful and can race a poll, so a model that
@@ -937,129 +834,12 @@ def _dash_pin(launcher, home, name: str, source: str, *, exists: bool) -> str:
     return name if ok else ""
 
 
-def _restart_app_host(settings: dict) -> str:
-    """Replace a strict (shell-owned) host with a plugin-owned non-strict one.
-
-    Only one host can hold the profile's chat store, so the shell must go
-    first; its host dies with it. Returns the new root or ``""``. When the
-    desktop app is open, its host belongs to the person: never kill it --
-    the load reports the refusal instead.
-    """
-    if _desktop_app_pid() > 0:
-        return ""
-    launcher = _launcher()
-    launcher.kill_desktop_app()
-    time.sleep(1.0)
-    home = launcher.find_home(str(settings.get("strata_home") or ""))
-    ok, _error = launcher.spawn_host(home, log_path=_PLUGIN_DIR / "_strata_host.log")
-    if not ok:
-        return ""
-    deadline = time.time() + 45.0
-    while time.time() < deadline:
-        root, _state = _app_state(fresh=True)
-        if root:
-            return root
-        time.sleep(0.5)
-    return ""
-
-
-def _app_load_worker(model: str) -> None:
-    """Load through the desktop app: ensure a host runs, then POST its load job.
-
-    The host is started plugin-owned (non-strict, page token reachable) rather
-    than through the shell: the shell's window token lives only in its window,
-    so a shell-started host answers every external POST ``403 bad-token`` and
-    the load never starts. When a host already answers, a ``403 bad-token``
-    restart swaps it for a plugin-owned one and retries once.
-    """
-    app = _app_mod()
-    settings = _settings()
-    global _WORKER_IN_FLIGHT
-    try:
-        app_root, _state = _app_state(fresh=True)
-        if not app_root:
-            _set_busy(loading=True, phase="starting", target=model, error="", warning="")
-            ok, error = _launcher().spawn_host(
-                _launcher().find_home(str(settings.get("strata_home") or "")),
-                log_path=_PLUGIN_DIR / "_strata_host.log")
-            if not ok:
-                _set_busy(loading=False, phase="error", error=error)
-                return
-            deadline = time.time() + 45.0
-            while time.time() < deadline:
-                app_root, _state = _app_state(fresh=True)
-                if app_root:
-                    break
-                time.sleep(0.5)
-            if not app_root:
-                _set_busy(loading=False, phase="error",
-                          error="the Strata app host did not become ready within 45s")
-                return
-
-        _set_busy(loading=True, phase="loading", target=model, error="")
-        pre_state = app.app_state(app_root, _PROBE_TIMEOUT)
-        seen_jobs = {json.dumps(job, sort_keys=True, default=str)
-                     for job in (pre_state.get("jobs") or [] if isinstance(pre_state, dict) else [])
-                     if isinstance(job, dict)}
-        if model:
-            code, payload = app.load_model(
-                app_root, model,
-                restart_host=lambda: _restart_app_host(settings))
-            if code not in (200, 202):
-                detail = ""
-                if isinstance(payload, dict):
-                    err = payload.get("error")
-                    detail = (err.get("message") if isinstance(err, dict) else str(err or "")) or ""
-                _set_busy(loading=False, phase="error",
-                          error=detail or f"the app answered {code or 'nothing'}")
-                return
-
-        _set_busy(loading=True, phase="waiting-resident", target=model, error="")
-        inst = app.wait_ready(app_root, _LOAD_TIMEOUT, poll_s=2.0, model=model,
-                              ignore_jobs=seen_jobs)
-        if inst is None:
-            # The app's own job list says why (its last error job, when one exists).
-            state = app.app_state(app_root)
-            reason = ""
-            jobs = state.get("jobs") if isinstance(state, dict) else None
-            for job in reversed(jobs or []):
-                if not isinstance(job, dict):
-                    continue
-                status = str(job.get("state") or job.get("status") or "").lower()
-                if status in ("error", "failed", "cancelled", "canceled"):
-                    err = job.get("error")
-                    if isinstance(err, dict):
-                        err = err.get("message") or err.get("detail") or ""
-                    reason = str(err or job.get("summary") or "")
-                    break
-            _set_busy(loading=False, phase="error",
-                      error=reason[:280] or "the app's model did not become ready")
-            return
-        _set_busy(loading=False, phase="done", target=_instance_model_id(inst) or model,
-                  error="", warning="")
-    except Exception as exc:  # health: allow BLE001
-        _set_busy(loading=False, phase="error", error=f"{type(exc).__name__}: {exc}"[:300])
-    finally:
-        with _BUSY_LOCK:
-            _WORKER_IN_FLIGHT = False
-
-
 def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
     """Start (if needed), load, then wait for residency. Reports phases via /status."""
     global _WORKER_IN_FLIGHT
     try:
         settings = _settings()
         live = _live_root(root, key)
-        # `_live_root` falls back to the first healthy root, and an idle app host
-        # (47831, no ready/resident instance) counts as one -- but it is not an
-        # engine: headless start must still run, or the worker would POST /v1/load
-        # to the app gateway and wait for a model nobody started. Only an app host
-        # actually owning an instance is already serving for this worker.
-        if live and _url_port(urllib.parse.urlparse(live), 0) == _APP_HOST_PORT:
-            app = _app_mod()
-            state = app.app_state(live.rstrip("/"), _PROBE_TIMEOUT)
-            if app.ready_instance(state) is None and app.resident_instance(state) is None:
-                live = None
         if not live:
             if not allow_start:
                 _set_busy(loading=False, phase="error", error="backend is not running")
@@ -1160,11 +940,8 @@ def load_model_route(payload: _LoadBody | None = None) -> Any:
         # Background only: the chip never launches the desktop app. `runtime start`
         # loads the model headless and the GUI picks it up through its API
         # connection (register_gui_connection), so opening the GUI later is enough.
-        use_app = False
-        target_worker = _load_worker
-        worker_args = (root, key, model, bool(settings["autostart"]))
-
-        threading.Thread(target=target_worker, daemon=True, args=worker_args).start()
+        threading.Thread(target=_load_worker, daemon=True,
+                         args=(root, key, model, bool(settings["autostart"]))).start()
     except Exception as exc:  # health: allow BLE001
         with _BUSY_LOCK:
             _WORKER_IN_FLIGHT = False
@@ -1175,11 +952,11 @@ def load_model_route(payload: _LoadBody | None = None) -> Any:
         starting_backend = _live_root(root, key) is None
     except Exception:  # health: allow BLE001 -- the worker owns the real state now
         starting_backend = False
-    return {"ok": True, "accepted": True, "target": model, "via_app": use_app,
+    return {"ok": True, "accepted": True, "target": model,
             "starting_backend": starting_backend}
 
 
-_TOGGLE_KEYS = ("unload_on_switch", "autostart", "prefer_app")
+_TOGGLE_KEYS = ("autostart",)
 
 
 @router.post("/settings")
@@ -1192,6 +969,10 @@ def settings_write(payload: dict) -> Any:
     """
     keys = [k for k in _TOGGLE_KEYS if isinstance(payload, dict) and k in payload]
     if not keys:
+        if isinstance(payload, dict) and payload:
+            # A stale client may still send a removed toggle (e.g. unload_on_switch):
+            # accept and drop it without writing anything.
+            return {"ok": True}
         return JSONResponse(status_code=400, content={"ok": False, "error": "nothing to set"})
 
     path = _PLUGIN_DIR / _OVERRIDE_NAME
@@ -1200,7 +981,7 @@ def settings_write(payload: dict) -> Any:
             current = _read_json_file(path)
             written = {}
             for key in keys:
-                written[key] = _as_bool(payload[key], current.get(key, key != "prefer_app"))
+                written[key] = _as_bool(payload[key], current.get(key, True))
                 current[key] = written[key]
             _write_json_atomic(path, current)
         global _SETTINGS_CACHE, _SETTINGS_AT

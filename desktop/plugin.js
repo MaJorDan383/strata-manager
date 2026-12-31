@@ -2,13 +2,10 @@
  * Strata lifecycle — desktop half.
  *
  * A status-bar chip showing whether the local Strata runtime is up and which model it
- * holds. The menu has two things:
- *
- *   1. **Models** — every model Strata has installed (plus what Hermes declares). Each row
- *      is a Load button; the row of the model that is loaded is the Unload button (same
- *      spot, same row). Spinner on the row that is working, plus a phase line while a
- *      start or load runs. There is no other Load/Unload control anywhere in the menu.
- *   2. the auto-unload toggle ("Unload when a turn uses another provider").
+ * holds. The menu lists every model Strata has installed (plus what Hermes declares).
+ * Each row is a Load button; the row of the model that is loaded is the Unload button
+ * (same spot, same row). Spinner on the row that is working, plus a phase line while a
+ * start or load runs. There is no other Load/Unload control anywhere in the menu.
  *
  * Why the chip exists next to the Python half: the agent half starts Strata when a turn
  * needs it and unloads after the user moves away. Those are "after the fact" — this chip
@@ -16,7 +13,9 @@
  * the first turn does not pay the cold-start latency.
  *
  * Data: GET /api/plugins/strata-lifecycle/status (the dashboard half talks to Strata
- * directly). POST /load, POST /unload free/claim VRAM; POST /settings toggles automation.
+ * directly). POST /load, POST /unload free/claim VRAM; POST /settings writes the
+ * automation toggles (``autostart``). Unloading on a provider switch is a fixed constant
+ * in the agent half, not a chip option.
  *
  * Plain ESM, loaded uncompiled — UI is jsx() calls, not JSX syntax.
  *
@@ -34,7 +33,6 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
   host,
   useQuery,
@@ -118,8 +116,6 @@ function StrataChip({ ctx }) {
   const loadInFlight = Boolean(serverBusy.loading) || busyLoad
   const phase = serverBusy.phase || ''
   const wantModel = state.default_model || state.model || ''
-  const onSwitch = state.unload_on_switch !== false
-  const preferApp = state.prefer_app !== false
 
   const unload = () => {
     setBusy(true)
@@ -184,20 +180,6 @@ function StrataChip({ ctx }) {
       })
   }
 
-  const save = (value) => {
-    ctx
-      .rest('/settings', { method: 'POST', body: { unload_on_switch: value } })
-      .then(() => status.refetch())
-      .catch(() => {})
-  }
-
-  const savePreferApp = (value) => {
-    ctx
-      .rest('/settings', { method: 'POST', body: { prefer_app: value } })
-      .then(() => status.refetch())
-      .catch(() => {})
-  }
-
   // Pick-time prewarm. A session-scoped pick (the desktop default) writes neither
   // config.yaml nor state.db until the first turn, so the Python watcher and the
   // pre_api_request hook both wait for a prompt. The renderer's model atom updates on the
@@ -229,7 +211,8 @@ function StrataChip({ ctx }) {
       (id) => id && (p === id || p.endsWith('/' + id) || p.includes(id))
     )
     if (!isStrata) return
-    if (d.autostart === false) return
+    // ``/status`` reports autostart as ``can_start``; there is no ``autostart`` field.
+    if (d.can_start === false) return
 
     const resident = (d.loaded || []).map((s) => String(s).toLowerCase())
     if (resident.some((s) => s && (s === p || p.endsWith('/' + s) || s.includes(p)))) return
@@ -321,21 +304,6 @@ function StrataChip({ ctx }) {
           !(state.models || []).length
             ? jsx('div', { className: NOTE, children: 'No models found.' })
             : null,
-          jsx(DropdownMenuSeparator, {}),
-          jsx(DropdownMenuItem, {
-            onSelect: () => save(!onSwitch),
-            children: [
-              jsx(Codicon, { name: onSwitch ? 'check' : 'blank', className: 'mr-2 text-xs' }),
-              'Unload when a turn uses another provider'
-            ]
-          }),
-          jsx(DropdownMenuItem, {
-            onSelect: () => savePreferApp(!preferApp),
-            children: [
-              jsx(Codicon, { name: preferApp ? 'check' : 'blank', className: 'mr-2 text-xs' }),
-              'Load through the Strata app (tray)'
-            ]
-          }),
           progressNote ? jsx('div', { className: NOTE, children: progressNote }) : null,
           notice ? jsx('div', { className: NOTE, children: notice }) : null,
           !notice && serverBusy.phase === 'error' && serverBusy.error
