@@ -61,6 +61,11 @@ _STATE_TIMEOUT = 1.5
 _UNLOAD_TIMEOUT = 200.0
 # A cold model load is minutes; the route accepts and returns, the worker gets the budget.
 _LOAD_TIMEOUT = 900.0
+#: How long the chip's load worker waits for a GUI-owned load to become resident before
+#: falling through to the headless fallback. The app's own cold load of a 15 GB model
+#: measured ~23 s (its job's ``readyMs``); a start needing longer is waited out with
+#: ``strata_app.gui_ready`` rather than answered with a second engine.
+_GUI_LOAD_WAIT_S = 20.0
 
 _PLUGIN_DIR = Path(__file__).resolve().parent.parent
 _OVERRIDE_NAME = "_settings_override.json"
@@ -79,6 +84,7 @@ _APP_PID_CACHE: tuple[float, int] = (0.0, 0)
 _APP_PID_TTL = 10.0
 _LAUNCHER = None
 _CATALOG = None
+_APP_MOD = None
 
 
 # ── shared modules, by path (the dashboard may not import the plugin package) ──
@@ -116,6 +122,14 @@ def _catalog_mod():
     if _CATALOG is None:
         _CATALOG = _module("strata_catalog.py")
     return _CATALOG
+
+
+def _app_mod():
+    """``strata_app.py``: the running Strata app's host API (GUI-owned loads)."""
+    global _APP_MOD
+    if _APP_MOD is None:
+        _APP_MOD = _module("strata_app.py")
+    return _APP_MOD
 
 
 # ── small helpers ────────────────────────────────────────────────────────────
@@ -654,10 +668,22 @@ def status() -> dict:
     # `runtime start` serves the run config's port (measured 8080), and the provider row
     # may still name the other one.
     live_root = _live_root(root, key)
-    up = bool(live_root)
-    probe_root = live_root or root
-    loaded, model, ctx, raw_state = _served_state(probe_root, key) if up else (False, "", 0, {})
     app_pid = _desktop_app_pid()
+    # The app can own an instance on a port the engine scan does not cover (its
+    # ``freePort`` walks up from 18500), and ``/api/native`` is the only place that
+    # says so. Read it only when the app is actually running and the scan came up
+    # empty, so a closed app costs nothing.
+    gui_root, gui_model = "", ""
+    if app_pid and not live_root:
+        try:
+            gui_base, served_model = _app_mod().gui_serving()
+            gui_root = _api_root(gui_base) if gui_base else ""
+            gui_model = served_model if gui_root else ""
+        except Exception:  # health: allow BLE001 -- the chip degrades to the scan
+            gui_root, gui_model = "", ""
+    up = bool(live_root or gui_root)
+    probe_root = live_root or gui_root or root
+    loaded, model, ctx, raw_state = _served_state(probe_root, key) if up else (False, "", 0, {})
 
     prov = _provider_block()
     configured_model = str(prov.get("model") or "")
@@ -687,16 +713,18 @@ def status() -> dict:
         "plugin": _PLUGIN_ID,
         "server_up": bool(up),
         "base_url": base_url,
-        "effective_base_url": (live_root or root) + "/v1",
+        "effective_base_url": (live_root or gui_root or root) + "/v1",
         "loaded": [model] if (loaded and model) else [],
         "model": model if loaded else "",
         "models": models,
         "busy": _busy_snapshot(),
         "can_start": bool(settings["autostart"]),
         # While the app owns the runtime its model is the app's to manage; that is
-        # disclosed in the menu and blocks only the automatic unload.
+        # disclosed in the menu and blocks only the automatic unload. ``gui_owned`` is
+        # the stronger statement: the app's own instance record says it is serving.
         "app_pid": app_pid,
         "app_owned": bool(app_pid),
+        "gui_owned": bool(gui_root),
         "can_unload": bool(up and loaded),
         "default_model": default_model,
         "configured_model": configured_model,
@@ -732,6 +760,15 @@ def unload(body: _UnloadBody | None = None) -> Any:
     # `runtime start` (the one this plugin spawned) serves the weights on 8080. Probing only
     # when the configured root is DOWN misses that case and reports "nothing is loaded".
     live = _live_root(root, key)
+    gui_owned = False
+    if not live and app_pid:
+        # The app may own the instance on a port the engine scan does not cover.
+        try:
+            gui_base, _gm = _app_mod().gui_serving()
+            live = _api_root(gui_base) if gui_base else ""
+            gui_owned = bool(live)
+        except Exception:  # health: allow BLE001
+            live = ""
     if not live:
         return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
                 "note": "backend is not running"}
@@ -748,9 +785,25 @@ def unload(body: _UnloadBody | None = None) -> Any:
         return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
                 "note": "nothing is loaded"}
 
+    if gui_owned:
+        # Free the instance THROUGH the app: the engine's own route would drop the
+        # weights while the app's instance record still says "ready", which is the same
+        # GUI/state split this change exists to remove.
+        did, detail = _app_mod().gui_unload(wanted or model)
+        if did:
+            return {"ok": True, "unloaded": [model or wanted or "model"],
+                    "app_owned": True, "gui_owned": True, "status": "unloaded"}
+        if not detail:
+            # Nothing resident from the app's point of view: the requested end state.
+            return {"ok": True, "unloaded": [], "app_owned": bool(app_pid),
+                    "gui_owned": True, "note": "nothing is loaded"}
+        # The app refused (busy, token stale): fall through to the engine's route so a
+        # refused GUI unload does not strand the VRAM.
+
     code, payload = _post_json(f"{root}/v1/unload", key, {}, _UNLOAD_TIMEOUT)
     if code == 200:
         return {"ok": True, "unloaded": [model or "model"], "app_owned": bool(app_pid),
+                "gui_owned": gui_owned,
                 "status": (payload or {}).get("status") if isinstance(payload, dict) else None}
     if code == 409:
         return {"ok": False, "unloaded": [], "app_owned": bool(app_pid),
@@ -775,14 +828,31 @@ def _source_exists(entry: dict) -> bool:
         return False
 
 
+def _is_app_slot(profile_id: object) -> bool:
+    """Whether a profile id is one of the Strata app's own ``app-N`` slots.
+
+    Mirrors the agent half's predicate: the two halves are loaded by path in separate
+    processes and share only ``strata_launch.py``/``strata_catalog.py``/``strata_app.py``.
+    Those slots belong to the desktop app -- ``loadEngine`` takes the first free one and
+    ``requireFreeSlot`` refuses a load while another session holds it -- so a headless
+    ``runtime start`` on one squats the slot the GUI needs, and produces a server the
+    packaged GUI cannot list (its ``/api/native`` ``external`` is hard-coded null).
+    """
+    return str(profile_id or "").strip().lower().startswith("app")
+
+
 def _dashboard_profile(home, settings: dict) -> str:
-    """Saved profile for the Load button: configured, the app's, ours, or one made now.
+    """Saved profile for the Load button: configured, ours, or one made now.
 
     Same order as the agent half, with one difference in what "made now" means: the
     plugin's own profile is bound to Strata's *current selection* -- the installed run
     config whose model is the one Hermes serves, else one whose components are present.
     ``strata profile create`` / ``strata profile use-config`` do the binding, so switching
     models in Strata is picked up without the user ever making a profile by hand.
+
+    The app's ``app-N`` slots are never chosen (see ``_is_app_slot``): this profile feeds
+    the *headless* ``runtime start`` fallback, and starting one of the GUI's own slots
+    headlessly locks the GUI out of it.
     """
     configured = str(settings.get("profile") or "").strip()
     if configured:
@@ -791,12 +861,10 @@ def _dashboard_profile(home, settings: dict) -> str:
     ok, payload = launcher.run_cli_json(home, ["profile", "list", "--output", "json"], timeout=20.0)
     entries = [p for p in (payload.get("profiles") or []) if isinstance(p, dict) and p.get("id")] \
         if ok and isinstance(payload, dict) else []
+    entries = [p for p in entries if not _is_app_slot(p.get("id"))]
     ids = [str(p.get("id")) for p in entries]
     startable = {str(p.get("id")): str(p.get("source_config") or "")
                  for p in entries if _source_exists(p)}
-    app = [i for i in startable if i.lower().startswith("app")]
-    if app:
-        return app[0]
     name = str(settings.get("provision_profile") or "hermes").strip() or "hermes"
 
     ok, payload = launcher.run_cli_json(home, ["models", "list", "--output", "json"], timeout=40.0)
@@ -840,49 +908,99 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
     try:
         settings = _settings()
         live = _live_root(root, key)
+        gui_owned = False
         if not live:
             if not allow_start:
                 _set_busy(loading=False, phase="error", error="backend is not running")
                 return
-            home = _launcher().find_home(str(settings.get("strata_home") or ""))
-            profile = _dashboard_profile(home, settings)
-            if not profile:
-                _set_busy(loading=False, phase="error",
-                          error="no saved Strata profile to start")
-                return
-            _set_busy(loading=True, phase="starting", target=model, error="", warning="")
-            ok, error = _launcher().spawn_runtime_start(
-                home, profile, log_path=_PLUGIN_DIR / "_strata_start.log")
-            if not ok:
-                _set_busy(loading=False, phase="error", error=error)
-                return
+            # GUI-owned first. The running Strata app starts and tracks the instance
+            # itself, so its GUI shows the model and its own Unload/Stop stay
+            # authoritative. A headless `runtime start` instead produces a server the
+            # packaged GUI cannot list (its /api/native `external` is hard-coded null)
+            # and squats one of the app's `app-N` profile slots, which locks the GUI out
+            # of its own Load ("Another Strata session may be using this model slot").
+            want = str(model or "").strip() or str(_provider_block().get("model") or "")
+            if want:
+                _set_busy(loading=True, phase="starting", target=want, error="", warning="")
+                base, phase, detail = _app_mod().gui_load(want, wait_s=_GUI_LOAD_WAIT_S)
+                if phase == _app_mod().READY:
+                    # ``gui_load`` answers in the agent half's ``.../v1`` convention; this
+                    # worker posts to ``{root}/v1/...``, so hand it the root.
+                    live, gui_owned = _api_root(base), True
+                elif phase == _app_mod().LOADING:
+                    # The app took the job: wait for ITS instance instead of putting a
+                    # second engine beside the one it is already starting.
+                    ready = _app_mod().gui_ready(want, timeout=_LOAD_TIMEOUT)
+                    live = _api_root(ready) if ready else ""
+                    gui_owned = bool(live)
+                    if not live:
+                        _set_busy(loading=False, phase="error",
+                                  error=(f"the Strata app did not finish loading {want}"
+                                         f" within {int(_LOAD_TIMEOUT)}s")[:300])
+                        return
+                elif phase == _app_mod().FAILED:
+                    # The app is the launcher here and it said no. Do not fall back to a
+                    # headless start: that would load a server the GUI cannot see (and,
+                    # for a model the app does not have, a DIFFERENT model).
+                    _set_busy(loading=False, phase="error",
+                              error=(detail or "the Strata app refused the load")[:300])
+                    return
+                elif _desktop_app_pid(fresh=True):
+                    # OFF: the app is running but was started without the opt-in, so this
+                    # load would be invisible to it. Say so on the chip, then load
+                    # headless so the click still does something.
+                    _set_busy(loading=True, phase="starting", target=want, error="",
+                              warning=("the Strata app is running but was started without "
+                                       "the API-token opt-in (STRATA_API_TOKEN_FILE); "
+                                       "loading headless, which the GUI cannot list"))
+            if not live:
+                home = _launcher().find_home(str(settings.get("strata_home") or ""))
+                profile = _dashboard_profile(home, settings)
+                if not profile:
+                    _set_busy(loading=False, phase="error",
+                              error="no saved Strata profile to start")
+                    return
+                _set_busy(loading=True, phase="starting", target=model, error="",
+                          warning="")
+                ok, error = _launcher().spawn_runtime_start(
+                    home, profile, log_path=_PLUGIN_DIR / "_strata_start.log")
+                if not ok:
+                    _set_busy(loading=False, phase="error", error=error)
+                    return
 
-        _set_busy(loading=True, phase="waiting", target=model, error="")
-        live = _wait_live_root(root, key, 90.0, strict=True)
-        if not live:
-            # Background only: report the failure instead of launching the desktop
-            # app. The chip never opens the GUI; the runtime's own log says why.
-            tail = ""
-            try:
-                tail = _launcher().read_tail(_PLUGIN_DIR / "_strata_start.log") or ""
-            except Exception:
+        if gui_owned:
+            # The app owns the instance and already reported it resident on the port its
+            # own instance record names: verify that port instead of scanning for an
+            # engine and posting a second load beside the one the app is running.
+            _set_busy(loading=True, phase="waiting-resident", target=model, error="")
+        else:
+            _set_busy(loading=True, phase="waiting", target=model, error="")
+            live = _wait_live_root(root, key, 90.0, strict=True)
+            if not live:
+                # Background only: report the failure instead of launching the desktop
+                # app. The chip never opens the GUI; the runtime's own log says why.
                 tail = ""
-            _set_busy(loading=False, phase="error",
-                      error=("the background runtime did not answer within 90s"
-                             + (f" ({tail})" if tail else ""))[:300])
-            return
+                try:
+                    tail = _launcher().read_tail(_PLUGIN_DIR / "_strata_start.log") or ""
+                except Exception:
+                    tail = ""
+                _set_busy(loading=False, phase="error",
+                          error=("the background runtime did not answer within 90s"
+                                 + (f" ({tail})" if tail else ""))[:300])
+                return
 
-        _set_busy(loading=True, phase="loading", target=model, error="")
-        code, payload = _post_json(f"{live}/v1/load", key,
-                                   {"model": model} if model else {}, 60.0)
-        if code not in (200, 202):
-            detail = ""
-            if isinstance(payload, dict):
-                err = payload.get("error")
-                detail = (err.get("message") if isinstance(err, dict) else str(err or "")) or ""
-            _set_busy(loading=False, phase="error",
-                      error=detail or f"/v1/load answered {code or 'nothing'}")
-            return
+            _set_busy(loading=True, phase="loading", target=model, error="")
+            code, payload = _post_json(f"{live}/v1/load", key,
+                                       {"model": model} if model else {}, 60.0)
+            if code not in (200, 202):
+                detail = ""
+                if isinstance(payload, dict):
+                    err = payload.get("error")
+                    detail = (err.get("message") if isinstance(err, dict)
+                              else str(err or "")) or ""
+                _set_busy(loading=False, phase="error",
+                          error=detail or f"/v1/load answered {code or 'nothing'}")
+                return
 
         _set_busy(loading=True, phase="waiting-resident", target=model, error="")
         deadline = time.time() + _LOAD_TIMEOUT
@@ -899,11 +1017,16 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
                     warning = (f"Strata serves a {ctx:,}-token window, below Hermes' 64K "
                                f"floor — turns will be refused. Relaunch Strata with at "
                                f"least 64K context (--context 64k).")
-                try:
-                    _launcher().register_gui_connection(
-                        live, key, (served or model or "").strip(), ctx)
-                except Exception:
-                    pass
+                if not gui_owned:
+                    # Only the headless fallback needs the bridge: the app already owns
+                    # a GUI-owned instance natively, so registering it as an external
+                    # "Strata (background)" API connection would just duplicate it in
+                    # Settings -> Models.
+                    try:
+                        _launcher().register_gui_connection(
+                            live, key, (served or model or "").strip(), ctx)
+                    except Exception:
+                        pass
                 _set_busy(loading=False, phase="done", target=model or served, error="",
                           warning=warning)
                 return

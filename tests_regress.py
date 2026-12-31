@@ -36,11 +36,76 @@ def eq(name: str, got: object, want: object) -> None:
     check(name, got == want, f"got {got!r}, want {want!r}")
 
 
+class _FakeApp:
+    """Stand-in for ``strata_app.py``: the GUI path is OFF until a test arms it.
+
+    The suite runs against a LIVE Strata install on a machine where the desktop app may
+    be running with the owner opt-in in place. Without this, ``_ensure_running`` /
+    ``_load_worker`` would reach the real host and could submit a real 15 GB load job.
+    Every loaded half gets this object in place of the module, and ``main()`` resets it
+    before each test so an armed phase can never leak into the next one.
+    """
+
+    OFF = "off"
+    READY = "ready"
+    LOADING = "loading"
+    FAILED = "failed"
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.phase = self.OFF
+        self.detail = ""
+        self.base = ""
+        self.serving: tuple[str, str] = ("", "")
+        self.unload_result: tuple[bool, str] = (False, "")
+        self.load_calls: list[str] = []
+        self.ready_calls: list[str] = []
+        self.unload_calls: list[str] = []
+
+    def arm(self, phase: str, *, base: str = "", detail: str = "") -> "_FakeApp":
+        self.phase = phase
+        self.base = base
+        self.detail = detail
+        return self
+
+    def gui_load(self, model: str, *, wait_s: float = 0.0,
+                 poll_s: float = 0.0) -> tuple[str, str, str]:
+        self.load_calls.append(str(model))
+        if self.phase == self.READY:
+            return self.base, self.READY, ""
+        if self.phase == self.LOADING:
+            return "", self.LOADING, ""
+        if self.phase == self.FAILED:
+            return "", self.FAILED, self.detail or "refused"
+        return "", self.OFF, ""
+
+    def gui_ready(self, model: str, *, timeout: float = 0.0,
+                  poll_s: float = 0.0) -> str:
+        self.ready_calls.append(str(model))
+        return self.base if self.phase in (self.READY, self.LOADING) else ""
+
+    def gui_serving(self) -> tuple[str, str]:
+        return self.serving
+
+    def gui_unload(self, model: str = "", *, timeout: float = 0.0) -> tuple[bool, str]:
+        self.unload_calls.append(str(model))
+        return self.unload_result
+
+
+FAKE_APP = _FakeApp()
+
+
 def load(name: str, filename: str):
     spec = importlib.util.spec_from_file_location(name, PLUGIN_DIR / filename)
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
+    # A dashboard half resolves ``strata_app`` lazily through ``_app_mod``; hand it the
+    # fake so no test can reach the live host.
+    if hasattr(mod, "_APP_MOD"):
+        mod._APP_MOD = FAKE_APP
     return mod
 
 
@@ -49,6 +114,8 @@ def load(name: str, filename: str):
 launch = load("strata_launch_under_test", "strata_launch.py")
 catalog = load("strata_catalog_under_test", "strata_catalog.py")
 agent = load("strata_lifecycle_under_test", "__init__.py")
+agent._APP = FAKE_APP          # the agent half caches through ``_app()``
+app_mod = load("strata_app_under_test", "strata_app.py")
 
 
 # ── URL parsing ──────────────────────────────────────────────────────────────
@@ -312,23 +379,31 @@ def test_profiles() -> None:
         eq("profile/source-missing", p._source_exists({"source_config": broken}), False)
         eq("profile/source-empty", p._source_exists({}), False)
 
-        # app-* wins over anything else when its run config is readable ...
-        eq("profile/prefers-app",
+        # The app's own slots are NEVER a headless target, even when readable: starting
+        # one squats the slot the GUI needs and produces a server the packaged GUI
+        # cannot list. This is the regression that hid a loaded model from the GUI.
+        eq("profile/app-slot-excluded",
            p._pick_profile([{"id": "hermes", "source_config": str(good)},
-                            {"id": "app-1", "source_config": str(good)}]), "app-1")
-        # ... but a broken app-* must lose to a startable one (the real Strata state).
-        eq("profile/broken-app-loses",
+                            {"id": "app-1", "source_config": str(good)}]), "hermes")
+        eq("profile/app-slot-only-is-empty",
+           p._pick_profile([{"id": "app-1", "source_config": str(good)}]), "")
+        eq("profile/app-slot-broken-loses",
            p._pick_profile([{"id": "app-1", "source_config": broken},
+                            {"id": "hermes", "source_config": str(good)}]), "hermes")
+        eq("profile/our-profile-wins-over-stranger",
+           p._pick_profile([{"id": "zzz", "source_config": str(good)},
                             {"id": "hermes", "source_config": str(good)}]), "hermes")
         eq("profile/only-startable",
            p._pick_profile([{"id": "one", "source_config": str(good)}]), "one")
-        eq("profile/single-broken-used",
-           p._pick_profile([{"id": "app-1", "source_config": broken}]), "app-1")
         eq("profile/ambiguous", p._pick_profile([{"id": "a", "source_config": str(good)},
                                                  {"id": "b", "source_config": str(good)}]), "")
+        # An explicit setting still wins: it is the owner's own choice, app slot or not.
         eq("profile/configured-wins",
            p._pick_profile([{"id": "app-1", "source_config": str(good)}], configured="mine"),
            "mine")
+        eq("profile/is-app-slot",
+           [p._is_app_slot(x) for x in ("app-1", "APP-2", " app-3", "hermes", "", None)],
+           [True, True, True, False, False, False])
 
 
 def test_provision() -> None:
@@ -1548,6 +1623,401 @@ def test_main_model_watch() -> None:
          agent._api_key, agent._PRELOAD_IN_FLIGHT, agent._PRELOAD_DESIRED) = original
 
 
+class _FakeClock:
+    """Deterministic monotonic/sleep so polling loops run instantly."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += max(0.0, float(seconds))
+
+
+def test_strata_app_unit() -> None:
+    """``strata_app``: the GUI host-API client, offline against stubbed HTTP.
+
+    Nothing here may reach the network: the module is exercised through stubbed
+    ``read_api_token``/``host_root``/``app_state``/``load_model``/``unload_instance``
+    and a fake clock.
+    """
+    m = app_mod
+    names = ("read_api_token", "host_root", "app_state", "load_model",
+             "unload_instance", "time", "urllib", "_PROBE_TIMEOUT")
+    saved = {n: getattr(m, n) for n in names}
+    real_load_model = m.load_model
+    real_unload_instance = m.unload_instance
+    clock = _FakeClock()
+    m.time = clock
+    m._PROBE_TIMEOUT = 0.0
+
+    def state(instances=None, installed=("a",), jobs=None) -> dict:
+        return {"instances": instances or [],
+                "installed": {"models": [{"model": x} for x in installed]},
+                "jobs": jobs or []}
+
+    inst = {"id": "1", "status": "ready", "phase": "idle", "model": "a", "port": 18501}
+    try:
+        # -- pure helpers ---------------------------------------------------
+        eq("app/ready-idle-unloaded-is-not-ready",
+           m.ready_instance(state([dict(inst, phase="unloaded")])) is None, True)
+        eq("app/ready-idle", m.ready_instance(state([inst]))["id"], "1")
+        eq("app/resident-loading",
+           m.resident_instance(state([{"id": "2", "status": "loading",
+                                       "phase": "loading", "model": "a"}]))["id"], "2")
+        eq("app/resident-none-when-idle-stopped",
+           m.resident_instance(state([dict(inst, phase="unloaded")])) is None, True)
+        eq("app/serving-base", m.serving_base("http://127.0.0.1:47831", inst),
+           "http://127.0.0.1:18501/v1")
+        eq("app/serving-base-no-port", m.serving_base("http://127.0.0.1:47831",
+                                                        {"id": "1"}), "")
+        eq("app/matches-by-model", m._matches({"model": "A"}, "a"), True)
+        eq("app/matches-by-api-id", m._matches({"apiModelId": "b"}, "b"), True)
+        eq("app/mismatch", m._matches({"model": "a"}, "b"), False)
+        eq("app/installed-ids", m.installed_ids(state(installed=("x", "y"))), ["x", "y"])
+        eq("app/installed-ids-missing", m.installed_ids({}), [])
+
+        # -- the safety property: no token means NO probe at all -------------
+        probed: list[int] = []
+        m.host_root = lambda *a, **k: (probed.append(1), "")[1]
+        m.read_api_token = lambda: ""
+        _base, phase, _detail = m.gui_load("a")
+        eq("app/no-token-is-off", phase, m.OFF)
+        eq("app/no-token-does-not-probe", probed, [])
+        eq("app/no-token-unload", m.gui_unload("a"), (False, ""))
+        eq("app/no-token-ready", m.gui_ready("a", timeout=0.5), "")
+
+        # -- gui_load -------------------------------------------------------
+        m.read_api_token = lambda: "tok"
+        m.host_root = lambda *a, **k: "http://127.0.0.1:47831"
+        posted: list[tuple] = []
+        m.load_model = lambda root, token, model, timeout=0: (
+            posted.append((root, token, model)), (202, {}))[1]
+
+        # Already resident: report it, submit no job.
+        m.app_state = lambda root, timeout=0: state([dict(inst, port=18502)])
+        base, phase, _d = m.gui_load("a", wait_s=1.0, poll_s=0.5)
+        eq("app/already-ready", phase, m.READY)
+        eq("app/already-ready-base", base, "http://127.0.0.1:18502/v1")
+        eq("app/already-ready-no-job", posted, [])
+
+        # Not installed: refused up front, so the app never gets a doomed job.
+        m.app_state = lambda root, timeout=0: state([], installed=("other",))
+        _base, phase, detail = m.gui_load("a", wait_s=1.0, poll_s=0.5)
+        eq("app/not-installed-refused", phase, m.FAILED)
+        check("app/not-installed-detail", "not installed" in detail, detail)
+        eq("app/not-installed-no-job", posted, [])
+
+        # Job accepted, then the instance appears.
+        posted.clear()
+        calls = {"n": 0}
+
+        def becomes_ready(root, timeout=0):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return state([], installed=("a",))
+            return state([dict(inst, port=18503)])
+
+        m.app_state = becomes_ready
+        base, phase, _d = m.gui_load("a", wait_s=2.0, poll_s=0.5)
+        eq("app/job-then-ready", phase, m.READY)
+        eq("app/job-submitted", posted,
+           [("http://127.0.0.1:47831", "tok", "a")])
+        eq("app/job-ready-base", base, "http://127.0.0.1:18503/v1")
+
+        # A job that errors is reported with the app's own words.
+        posted.clear()
+
+        def job_errors(root, timeout=0):
+            calls["n"] += 1
+            if calls["n"] % 2 == 1:
+                return state([], installed=("a",))
+            return state([], installed=("a",),
+                         jobs=[{"id": "j9", "state": "error",
+                                "error": "not enough VRAM"}])
+
+        m.app_state = job_errors
+        _base, phase, detail = m.gui_load("a", wait_s=2.0, poll_s=0.5)
+        eq("app/job-error-is-failed", phase, m.FAILED)
+        check("app/job-error-detail", "VRAM" in detail, detail)
+
+        # Still starting when the window closes: LOADING, not a failure.
+        m.app_state = lambda root, timeout=0: state([], installed=("a",))
+        _base, phase, _d = m.gui_load("a", wait_s=1.0, poll_s=0.5)
+        eq("app/never-ready-is-loading", phase, m.LOADING)
+        check("app/loading-slept", bool(clock.sleeps), str(clock.sleeps))
+
+        # gui_ready waits for the app's instance instead of port-scanning.
+        m.app_state = lambda root, timeout=0: state([dict(inst, port=18504)])
+        eq("app/gui-ready", m.gui_ready("a", timeout=1.0, poll_s=0.5),
+           "http://127.0.0.1:18504/v1")
+        m.app_state = lambda root, timeout=0: state([])
+        eq("app/gui-ready-none", m.gui_ready("a", timeout=0.5, poll_s=0.25), "")
+
+        # -- gui_serving / gui_unload ---------------------------------------
+        m.app_state = lambda root, timeout=0: state(
+            [dict(inst, id="9", port=18505)])
+        eq("app/serving", m.gui_serving(), ("http://127.0.0.1:18505/v1", "a"))
+        m.app_state = lambda root, timeout=0: state([])
+        eq("app/serving-empty", m.gui_serving(), ("", ""))
+
+        un: list[tuple] = []
+        m.unload_instance = lambda root, token, iid, timeout=0: (
+            un.append((root, iid)), (200, {}))[1]
+        m.app_state = lambda root, timeout=0: state(
+            [{"id": "7", "status": "ready", "phase": "idle", "model": "a",
+              "port": 18500}])
+        eq("app/unload-ok", m.gui_unload("a"), (True, ""))
+        eq("app/unload-target", un, [("http://127.0.0.1:47831", "7")])
+        # Nothing resident, and an idle-stopped record: not applicable, so the
+        # caller falls back to the engine's own route.
+        m.app_state = lambda root, timeout=0: state([])
+        eq("app/unload-nothing-resident", m.gui_unload("a"), (False, ""))
+        m.app_state = lambda root, timeout=0: state(
+            [dict(inst, id="8", phase="unloaded")])
+        eq("app/unload-idle-not-resident", m.gui_unload("a"), (False, ""))
+        m.unload_instance = lambda root, token, iid, timeout=0: (409, {"error": "busy"})
+        m.app_state = lambda root, timeout=0: state(
+            [{"id": "7", "status": "ready", "phase": "idle", "model": "a",
+              "port": 18500}])
+        _ok, detail = m.gui_unload("a")
+        eq("app/unload-refused", _ok, False)
+        check("app/unload-refused-detail", "busy" in detail, detail)
+
+        # -- the token really rides on the write (strict-mode guard, rule 4) --
+        import urllib.error as _ue
+        import urllib.request as _ur
+        seen: list[tuple] = []
+
+        class _Resp:
+            def __init__(self, body: bytes) -> None:
+                self._b = body
+
+            def read(self) -> bytes:
+                return self._b
+
+            def __enter__(self) -> "_Resp":
+                return self
+
+            def __exit__(self, *a) -> bool:
+                return False
+
+        def _urlopen(req, timeout=0):
+            seen.append((req.full_url, dict(req.headers), req.data))
+            return _Resp(b'{"ok":true}')
+
+        m.urllib = types.SimpleNamespace(
+            request=types.SimpleNamespace(Request=_ur.Request, urlopen=_urlopen),
+            error=_ue)
+        m.load_model = real_load_model
+        m.unload_instance = real_unload_instance
+        code, _body = m.load_model("http://127.0.0.1:47831", "sekret", "a")
+        eq("app/post-code", code, 200)
+        eq("app/post-url", seen[0][0],
+           "http://127.0.0.1:47831/api/native/operations")
+        headers = {k.lower(): v for k, v in seen[0][1].items()}
+        eq("app/post-token-header", headers.get("x-strata-token"), "sekret")
+        eq("app/post-payload", json.loads(seen[0][2].decode()),
+           {"kind": "load", "args": {"model": "a"}})
+        code, _body = m.unload_instance("http://127.0.0.1:47831", "sekret", "7")
+        eq("app/unload-url", seen[-1][0],
+           "http://127.0.0.1:47831/api/native/instances/7/unload")
+        eq("app/unload-code", code, 200)
+    finally:
+        for n, v in saved.items():
+            setattr(m, n, v)
+
+
+def test_gui_owned_load_agent() -> None:
+    """A running, opted-in Strata app is the launcher: the model loads THROUGH it.
+
+    The packaged GUI cannot list a server it did not start (its ``/api/native``
+    ``external`` is hard-coded null), so a headless start here would both hide the
+    model from the GUI and squat one of the app's ``app-N`` profile slots.
+    """
+    keys = ("_launcher", "_settings", "_health", "_publish_runtime", "_strata_home",
+            "_discover_profile", "_desktop_app_pid", "_adopt_endpoint",
+            "_register_gui_connection", "GUI_LOAD_WAIT_S", "HEALTH_DEADLINE_S",
+            "START_BACKOFF_S")
+    saved = {k: getattr(agent, k) for k in keys}
+    spawned: list[str] = []
+    adopted: list[str] = []
+    published: list[dict] = []
+    fake_launcher = types.SimpleNamespace(
+        port_open=lambda host, port, timeout=0: False,
+        spawn_runtime_start=lambda home, profile, wait_s=300, log_path=None: (
+            spawned.append(profile), (True, ""))[1],
+        run_cli_json=lambda *a, **k: (True, {}),
+        read_tail=lambda path=None, max_chars=240: "",
+        PORT_CANDIDATES=(18500, 18501, 18502, 8080, 8081))
+    agent._launcher = lambda: fake_launcher
+    agent._strata_home = lambda: Path("C:/fake/Strata")
+    agent._discover_profile = lambda home=None, model="": "hermes"
+    agent._settings = lambda: {"provider": "strata",
+                               "base_url": "http://127.0.0.1:18500", "model": ""}
+    agent._health = lambda *a, **k: None
+    agent._publish_runtime = lambda **fields: published.append(fields)
+    agent._desktop_app_pid = lambda: 4242
+    agent._adopt_endpoint = lambda found, provider: (adopted.append(found), found)[1]
+    agent._register_gui_connection = lambda *a, **k: None
+    agent.GUI_LOAD_WAIT_S = 0.0
+    agent.HEALTH_DEADLINE_S = 0.3
+    # The FAILED case below arms the start backoff; the OFF case must still be able to
+    # reach the headless spawn in the same test run.
+    agent.START_BACKOFF_S = 0.0
+    agent._LAST_FAILED_START = 0.0
+    agent._BOUND_UNHEALTHY_UNTIL = 0.0
+    try:
+        # READY: adopt the port the app's instance names; never spawn headless.
+        FAKE_APP.arm(FAKE_APP.READY, base="http://127.0.0.1:18501/v1")
+        eq("gui-load/adopts-app-port",
+           agent._ensure_running("http://127.0.0.1:18500/v1", "k", model="m"),
+           "http://127.0.0.1:18501/v1")
+        eq("gui-load/no-headless-spawn", spawned, [])
+        eq("gui-load/asked-for-model", FAKE_APP.load_calls, ["m"])
+        check("gui-load/published-up",
+              any(p.get("server_up") for p in published), str(published))
+
+        # LOADING: the app took the job -- do NOT put a second engine beside it.
+        spawned.clear()
+        FAKE_APP.load_calls.clear()
+        FAKE_APP.arm(FAKE_APP.LOADING)
+        check("gui-load/loading-returns-none",
+              agent._ensure_running("http://127.0.0.1:18500/v1", "k",
+                                    model="m") is None)
+        eq("gui-load/loading-no-headless", spawned, [])
+
+        # FAILED: the app is the launcher and it said no -- no invisible fallback.
+        spawned.clear()
+        published.clear()
+        FAKE_APP.arm(FAKE_APP.FAILED, detail="m is not installed in Strata")
+        check("gui-load/failed-returns-none",
+              agent._ensure_running("http://127.0.0.1:18500/v1", "k",
+                                    model="m") is None)
+        eq("gui-load/failed-no-headless", spawned, [])
+        check("gui-load/failed-reports-reason",
+              any("not installed" in str(p.get("last_start_error")) for p in published),
+              str(published))
+
+        # OFF (app closed): the headless fallback still works.
+        spawned.clear()
+        FAKE_APP.load_calls.clear()
+        FAKE_APP.arm(FAKE_APP.OFF)
+        agent._desktop_app_pid = lambda: 0
+        out = agent._ensure_running("http://127.0.0.1:18500/v1", "k", model="m")
+        check("gui-load/off-falls-back", out is None, str(out))
+        eq("gui-load/off-spawned-headless", spawned, ["hermes"])
+
+        # The user loaded it in the GUI themselves, on a port the engine scan does not
+        # cover: adopt that instance instead of starting a second engine beside it.
+        spawned.clear()
+        FAKE_APP.load_calls.clear()
+        FAKE_APP.serving = ("http://127.0.0.1:18507/v1", "m")
+        agent._desktop_app_pid = lambda: 4242
+        eq("gui-load/adopts-gui-instance",
+           agent._ensure_running("http://127.0.0.1:18500/v1", "k", model="m"),
+           "http://127.0.0.1:18507/v1")
+        eq("gui-load/adopt-spawns-nothing", spawned, [])
+        eq("gui-load/adopt-loads-nothing", FAKE_APP.load_calls, [])
+
+        # A GUI instance serving a DIFFERENT model is not adoptable: the picked model
+        # has to be loaded, so this falls through to the GUI load path.
+        spawned.clear()
+        FAKE_APP.load_calls.clear()
+        FAKE_APP.serving = ("http://127.0.0.1:18507/v1", "other-model")
+        FAKE_APP.arm(FAKE_APP.OFF)
+        check("gui-load/mismatch-not-adopted",
+              agent._ensure_running("http://127.0.0.1:18500/v1", "k",
+                                    model="m") is None)
+        # App running but not opted in: warn, then the headless fallback still serves
+        # the turn -- it just cannot be seen by the GUI.
+        eq("gui-load/mismatch-falls-back-headless", spawned, ["hermes"])
+
+        # A closed app must cost nothing: no probe at all.
+        FAKE_APP.serving = ("http://127.0.0.1:18507/v1", "m")
+        agent._desktop_app_pid = lambda: 0
+        agent._strata_home = lambda: Path("C:/fake/Strata")
+        probed: list[str] = []
+        real_serving = FAKE_APP.gui_serving
+        FAKE_APP.gui_serving = lambda: (probed.append("x"), real_serving())[1]
+        agent._ensure_running("http://127.0.0.1:18500/v1", "k", model="m")
+        eq("gui-load/closed-app-no-probe", probed, [])
+        FAKE_APP.gui_serving = real_serving
+    finally:
+        for k, v in saved.items():
+            setattr(agent, k, v)
+
+
+def test_dashboard_load_worker_gui_owned() -> None:
+    """The chip's Load commands a running Strata app instead of going headless."""
+    try:
+        import fastapi  # noqa: F401
+        import pydantic  # noqa: F401
+    except Exception:
+        CHECKS.append("dash/load-worker-gui")
+        FAILURES.append("dash/load-worker-gui — fastapi/pydantic unavailable")
+        return
+    api = load("strata_plugin_api_gui_under_test", "dashboard/plugin_api.py")
+    spawned: list[str] = []
+    posted: list[str] = []
+    api._settings = lambda: {"provider": "strata",
+                             "base_url": "http://127.0.0.1:18500/v1", "key_env": "K",
+                             "autostart": True, "sync_models": True,
+                             "profile": "", "strata_home": ""}
+    api._api_key = lambda *_: "k"
+    api._live_root = lambda root, key, strict=False: None
+    api._wait_live_root = lambda root, key, deadline, strict=False: ""
+    api._provider_block = lambda: {"model": "m"}
+    api._desktop_app_pid = lambda fresh=False: 4242
+    api._served_state = lambda root, key: (True, "m", 262144, {})
+    api._post_json = lambda url, key, payload, timeout: (
+        posted.append(url), (200, {}))[1]
+    api._launcher = lambda: types.SimpleNamespace(
+        port_open=lambda host, port, timeout=0: False,
+        find_home=lambda explicit="": Path("C:/fake/Strata"),
+        spawn_runtime_start=lambda home, profile, wait_s=300, log_path=None: (
+            spawned.append(profile), (True, ""))[1],
+        read_tail=lambda path=None, max_chars=240: "",
+        register_gui_connection=lambda *a, **k: True,
+        PORT_CANDIDATES=(18500, 18501, 18502, 8080, 8081))
+    api._WORKER_IN_FLIGHT = False
+    api._BUSY.update({"loading": False, "phase": "", "target": "", "error": "",
+                      "since": 0.0, "warning": ""})
+    try:
+        # READY: verify residency on the app's own port; no headless spawn and no
+        # second ``/v1/load`` beside the one the app is already running.
+        FAKE_APP.arm(FAKE_APP.READY, base="http://127.0.0.1:18501/v1")
+        api._load_worker("http://127.0.0.1:18500", "k", "m", True)
+        eq("gui-dash/no-headless-spawn", spawned, [])
+        eq("gui-dash/no-second-load-post", posted, [])
+        eq("gui-dash/done", api._BUSY["phase"], "done")
+        eq("gui-dash/target", api._BUSY["target"], "m")
+
+        # LOADING: wait for the app's instance, still no second engine.
+        spawned.clear()
+        FAKE_APP.load_calls.clear()
+        FAKE_APP.arm(FAKE_APP.LOADING, base="http://127.0.0.1:18502/v1")
+        api._load_worker("http://127.0.0.1:18500", "k", "m", True)
+        eq("gui-dash/loading-no-spawn", spawned, [])
+        eq("gui-dash/loading-asked-app", FAKE_APP.ready_calls, ["m"])
+        eq("gui-dash/loading-done", api._BUSY["phase"], "done")
+
+        # FAILED: report it; do not fall back to an invisible headless start.
+        spawned.clear()
+        FAKE_APP.arm(FAKE_APP.FAILED, detail="m is not installed in Strata")
+        api._load_worker("http://127.0.0.1:18500", "k", "m", True)
+        eq("gui-dash/failed-no-spawn", spawned, [])
+        eq("gui-dash/failed-phase", api._BUSY["phase"], "error")
+        check("gui-dash/failed-detail",
+              "not installed" in str(api._BUSY["error"]), str(api._BUSY["error"]))
+    finally:
+        api._WORKER_IN_FLIGHT = False
+
+
 def test_package() -> None:
     import yaml
 
@@ -1578,8 +2048,7 @@ def test_foreign_occupant_gate() -> None:
     """8080 answered by Basalt (service != strata) is not a Strata mid-boot.
 
     The bound-unhealthy gate must not wait on it: the plugin falls straight
-    through to the headless ``runtime start`` and arms no backoff. There is no
-    app path left to fall back to.
+    through to the headless ``runtime start`` and arms no backoff.
     """
     original_launcher = agent._launcher
     original_json_get = agent._json_get
@@ -1614,8 +2083,13 @@ def test_foreign_occupant_gate() -> None:
         check("foreign-occupant/no-bound-backoff", agent._BOUND_UNHEALTHY_UNTIL == 0.0,
               str(agent._BOUND_UNHEALTHY_UNTIL))
         check("foreign-occupant/returns-none", out is None, str(out))
-        check("foreign-occupant/no-app-module", not hasattr(agent, "_APP")
-              and not hasattr(agent, "_start_via_app"))
+        # The removed app-*spawn* path stays gone: ``_APP`` is now the host-API client
+        # cache (it commands a GUI that is ALREADY running), never a spawner.
+        check("foreign-occupant/no-app-spawn-path",
+              not hasattr(agent, "_start_via_app")
+              and not hasattr(agent, "spawn_desktop_app")
+              and not hasattr(launch, "spawn_desktop_app")
+              and not hasattr(launch, "spawn_host"))
     finally:
         (agent._launcher, agent._json_get, agent._health, agent._settings,
          agent._strata_home, agent._discover_profile, agent._publish_runtime) = (
@@ -1735,7 +2209,10 @@ def main() -> int:
                test_package,
                test_main_model_watch, test_foreign_occupant_gate,
                test_gui_connection_registration,
-               test_idle_engine_wrong_model_is_not_adopted):
+               test_idle_engine_wrong_model_is_not_adopted,
+               test_strata_app_unit, test_gui_owned_load_agent,
+               test_dashboard_load_worker_gui_owned):
+        FAKE_APP.reset()      # no armed GUI phase may leak into the next test
         try:
             fn()
         except Exception as exc:  # a crash is a failure, named

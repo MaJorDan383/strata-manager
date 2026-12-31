@@ -92,9 +92,14 @@ START_BACKOFF_S = 120.0
 BOUND_UNHEALTHY_BACKOFF_S = 60.0
 # A CLI call is ~0.4 s; discovery is cached so it never runs per turn.
 PROFILE_TTL_S = 60.0
-#: The Strata desktop app's host port (shell-prefs.mjs DEFAULT_PORT). The plugin never
-#: loads through it; scans skip it because the gateway carries no engine /health.
+#: The Strata desktop app's host port (shell-prefs.mjs DEFAULT_PORT). Scans skip it as an
+#: *engine* root because its /health is the SPA shell, but when the app is running the
+#: plugin loads THROUGH its host API (strata_app.gui_load) so the GUI owns the instance.
 APP_HOST_PORT = 47831
+#: How long the turn hook waits for a GUI-owned load to become resident. The app's own
+#: cold load of a 15 GB model measured ~23 s (its job's ``readyMs``); a start that needs
+#: longer is reported as LOADING and finishes behind the hook, like a headless one.
+GUI_LOAD_WAIT_S = 20.0
 #: Automatic unload when a session switches away from Strata is always on.
 UNLOAD_ON_SWITCH = True
 
@@ -137,6 +142,7 @@ _HOME_CACHE: tuple[float, Path | None] | None = None
 _PROFILE_CACHE: tuple[float, str] | None = None
 _LAUNCHER = None
 _CATALOG = None
+_APP = None
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 _DESKTOP_APP_EXE = "strata-desktop.exe"
@@ -195,6 +201,13 @@ def _by_path(filename: str):
 
 def _launcher():
     return _by_path("strata_launch.py")
+
+
+def _app():
+    global _APP
+    if _APP is None:
+        _APP = _by_path("strata_app.py")
+    return _APP
 
 
 def _catalog_mod():
@@ -685,15 +698,32 @@ def _source_exists(entry: dict) -> bool:
         return False
 
 
+def _is_app_slot(profile_id: object) -> bool:
+    """Whether a profile id is one of the Strata app's own ``app-N`` slots.
+
+    Those slots belong to the desktop app: ``loadEngine`` picks the first free one and
+    ``requireFreeSlot`` refuses a load while another session holds it. A headless
+    ``runtime start`` on one therefore both squats the slot the GUI needs -- its Load then
+    answers "Another Strata session may be using this model slot" -- and produces a server
+    the packaged GUI cannot list (its ``/api/native`` ``external`` is hard-coded null).
+    Headless starts never target them; the GUI fills its own slots through
+    ``strata_app.gui_load``.
+    """
+    return str(profile_id or "").strip().lower().startswith("app")
+
+
 def _pick_profile(entries: list[dict], configured: str = "") -> str:
-    """Choose a profile to start: configured, the app's own, ours, or the only startable one."""
+    """Choose a profile to start HEADLESS: configured, ours, or the only startable one.
+
+    The app's ``app-N`` slots are excluded (see ``_is_app_slot``): with nothing else
+    startable the answer is "" and ``_discover_profile`` provisions our own profile rather
+    than borrowing the GUI's.
+    """
     if configured:
         return configured
+    entries = [p for p in entries if not _is_app_slot(p.get("id"))]
     ids = [str(p.get("id")) for p in entries]
     startable = [str(p.get("id")) for p in entries if _source_exists(p)]
-    app = [i for i in startable if i.lower().startswith("app")]
-    if app:
-        return app[0]
     if DEFAULT_PROVISION_PROFILE in startable:
         return DEFAULT_PROVISION_PROFILE
     if len(startable) == 1:
@@ -811,16 +841,17 @@ def _provision_profile(home: Path | None, name: str, want: str = "") -> str:
 
 
 def _discover_profile(home: Path | None = None, model: str = "") -> str:
-    """Which saved profile to start.
+    """Which saved profile to start HEADLESS (the fallback; see ``_pick_profile``).
 
-    The plugin setting wins. Otherwise: the desktop app's own profile (``app-*``) when its
-    run config is readable, then a profile this plugin provisioned, then the only startable
-    profile. With nothing startable -- or when our own profile points at a model Strata no
-    longer selects -- it binds the plugin profile to Strata's current selection. When
-    *model* names an installed model (a Hermes pick), our own profile is repinned to it
-    first, so the headless fallback starts the picked model, not the stale one the
-    profile was pinned to. All through the documented ``strata profile``/``strata models``
-    CLI; never by parsing Strata's files.
+    The plugin setting wins. Otherwise: a profile this plugin provisioned, then the only
+    startable one that is not one of the app's ``app-N`` slots -- those belong to the
+    desktop app and a headless start on one squats the slot its own Load needs. With
+    nothing startable -- or when our own profile points at a model Strata no longer
+    selects -- it binds the plugin profile to Strata's current selection. When *model*
+    names an installed model (a Hermes pick), our own profile is repinned to it first, so
+    the headless fallback starts the picked model, not the stale one the profile was pinned
+    to. All through the documented ``strata profile``/``strata models`` CLI; never by
+    parsing Strata's files.
     """
     global _PROFILE_CACHE
     try:
@@ -988,6 +1019,23 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
     provider = str(_settings().get("provider") or DEFAULT_PROVIDER)
 
     found = _first_healthy(base_url, key)
+    if not found and _desktop_app_pid():
+        # The app can own an instance on a port the engine scan does not cover: its
+        # ``freePort`` walks up from 18500, and the scan only knows a few candidates.
+        # Ask the app what it is serving instead of starting a second engine beside
+        # the one the GUI already owns. Gated on the process list so a closed app
+        # costs nothing, and only adopted for the model actually asked for -- a
+        # mismatch falls through to the GUI load below, which swaps it.
+        try:
+            gui_base, gui_model = _app().gui_serving()
+        except Exception:  # health: allow BLE001 -- the scan already came up empty
+            gui_base, gui_model = "", ""
+        want_model = str(model or "").strip().lower()
+        if gui_base and (not want_model or not gui_model
+                         or gui_model.strip().lower() == want_model):
+            found = gui_base
+            logger.info("strata-lifecycle: adopting the Strata app's instance on %s",
+                        gui_base)
     # The selected main model can differ from the one the server already serves
     # (another Strata model picked in Hermes): a healthy endpoint is then not enough --
     # start the selected model instead of adopting the old one. ``/health`` reports the
@@ -1015,6 +1063,54 @@ def _ensure_running(base_url: str, key: str, model: str = "") -> str | None:
         adopted = _adopt_endpoint(found, provider)
         _register_gui_connection(adopted, key, model)
         return adopted
+
+    # ── GUI-owned load ───────────────────────────────────────────────────────────
+    # Nothing healthy is serving the picked model, so this call has to START one. When
+    # the Strata app is running and the owner opted it in (STRATA_API_TOKEN_FILE), the
+    # load goes THROUGH the app's host API: the app then owns the instance, shows it in
+    # its GUI, and its own Unload/Stop stay authoritative. A headless `runtime start`
+    # instead produces a server the packaged GUI cannot see at all -- its /api/native
+    # `external` list is hard-coded null -- and it squats the app's `app-N` profile
+    # slot, so the GUI's own Load then refuses with "another Strata session may be
+    # using this model slot". Headless stays the fallback for a closed app.
+    want = str(model or "").strip() or str(_settings().get("model") or "").strip()
+    if want:
+        base, phase, detail = _app().gui_load(want, wait_s=GUI_LOAD_WAIT_S)
+        if phase == _app().READY:
+            with _STATE_LOCK:
+                _LAST_FAILED_START = 0.0
+            _BOUND_UNHEALTHY_UNTIL = 0.0
+            _LAST_START_ERROR = ""
+            _publish_runtime(server_up=True, last_start_error="", model=want)
+            logger.info("strata-lifecycle: the Strata app loaded %s; serving on %s",
+                        want, base)
+            adopted = _adopt_endpoint(base, provider)
+            return adopted
+        if phase == _app().LOADING:
+            # The app took the job and is still starting it: report it as the launcher
+            # of record and let the load finish behind the hook, like a headless one.
+            _publish_runtime(server_up=True, last_start_error="", model=want,
+                             last_spawn_at=time.time())
+            logger.info("strata-lifecycle: the Strata app is still loading %s; the start "
+                        "continues behind the hook", want)
+            return None
+        if phase == _app().FAILED:
+            # The app is the launcher here and it said no. Do NOT fall back to a
+            # headless start: that would load a server the GUI cannot see (and, for a
+            # model the app does not have, a DIFFERENT model) behind a failed pick.
+            _LAST_START_ERROR = detail or "the Strata app refused the load"
+            _LAST_FAILED_START = time.monotonic()
+            _publish_runtime(server_up=False, last_start_error=_LAST_START_ERROR,
+                             last_start_at=time.time())
+            logger.warning("strata-lifecycle: the Strata app refused the load of %s: %s",
+                           want, _LAST_START_ERROR)
+            return None
+        elif _desktop_app_pid():
+            # OFF: the app is running but was started without the opt-in, so this load
+            # would be invisible to it. Say so, then load headless so the turn works.
+            logger.warning("strata-lifecycle: the Strata app is running but was started "
+                           "without the API-token opt-in (STRATA_API_TOKEN_FILE); loading "
+                           "headless, which the GUI cannot list")
 
     host, port = _host_port(base_url)
     launcher = _launcher()

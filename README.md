@@ -3,49 +3,59 @@
 Keeps Strata usable from Hermes: its served model stays in the picker, and a turn that
 needs Strata starts the model instead of failing with a bare connection error.
 
-**Headless-first (v1.5.2, the default):** a start runs `strata runtime start` for the
-saved profile with no desktop app spawned. The runtime writes Strata's own
-`runtime/`/`procs/` records, so when the Strata app is opened afterwards its
-`strata_status` scan reports the loaded model under `/api/native` `external` — the
-app sees it without Hermes ever launching it. The app host (47831) being open but
-idle never blocks the headless start, in either half. `prefer_app: true` keeps the
-app-first path below.
+**GUI-owned first (v1.7.0, the default):** when the Strata app is running *and* the owner
+has opted it in, the load goes **through the app's own host API** —
+`strata_app.py` posts `POST /api/native/operations {"kind":"load"}` to `127.0.0.1:47831`,
+the same route the Models page's Load button uses. The app then starts the engine under
+its own Control profile, tracks the instance, and **its GUI shows the loaded model**; its
+Unload/Stop buttons stay authoritative. This plugin never launches or parks the app — it
+only commands one that is already running.
 
-**App-first (`prefer_app: true`):** the start goes *through the Strata desktop app* —
-`strata_app.py` finds its host API on `127.0.0.1:47831`, launches `strata-desktop.exe`
-without activation when it is not running, and posts the app's own load job. The app has
-no "start in tray" switch, so the launcher moves the shell's window off-screen the
-instant its show event fires (`EVENT_OBJECT_SHOW`, 5 ms poll backstop) and posts
-`WM_CLOSE` to it — the window's own close button — only once the app is genuinely up:
-the page has put its version in the caption (`Strata vX`), the webview has rendered, the
-host answers on 47831, **and** the host's own `GET /api/native` reports
-`available: true`. The caption alone appears seconds before that settles (the host
-spends 6–12+ s on startup engine/model checks, longer when it retries a failed check);
-a close sent in that window quits the app instead of parking it, which is why a
-chip-triggered load used to flash and vanish while `/api/native` never came up.
-With `shell-prefs.json` `tray: true` (read by the shell at start) the
-window then parks in the tray; its position is put back (still hidden) for the tray's
-"Open Strata". The move only ever targets a shown window, so "home" is the shell's final
-placement; if the app never becomes ready the window is put back the same way, leaving
-it visible rather than stuck off-screen. The loaded model keeps running in the
-background behind the parked window. The app then owns the
-engine (`--die-with-pid`), so **its GUI and tray always know the loaded model** and its
-Unload/Stop buttons stay authoritative — the reason this plugin exists. The app host is
-also the stable OpenAI gateway for inference (`http://127.0.0.1:47831/v1`, same serving
-key as Hermes'), so `providers.strata.base_url` points there and survives engine-port
-changes. The chip's Unload goes through the app for instances it owns.
+The opt-in is Strata's own documented owner switch (#12310): the shell starts its host with
+`STRATA_WINDOW_TOKEN`, which puts the request guard in *strict* mode, so every state change
+from a non-browser peer must carry the launch's secret (`request-guard.mjs`, rule 4) —
+without it an external POST answers `403 {"code":"bad-token"}`. `STRATA_API_TOKEN_FILE`
+makes the host write that secret to an owner-only file for local automation; the host
+writes it at start and **removes it at exit**, so the file's presence is also the signal
+that the app is up *and* opted in. Point it anywhere:
 
-**Headless fallback:** when the app cannot (missing exe, refused job, `prefer_app: false`),
-the old path remains — `strata runtime start` for the saved profile, engine on its run
-config's port, engine-level `/v1/unload`. An app failure gates only the app path (its own
-backoff); the headless path still runs the same turn, so a broken app never blocks the
-model.
+```bat
+setx STRATA_API_TOKEN_FILE "%LOCALAPPDATA%\Strata\api-token.txt"
+```
+
+then restart Strata once. `strata_app.token_file()` reads that variable and falls back to
+that default path.
+
+**Why this is the only kind of load the GUI can see.** Strata 0.2.47's packaged host never
+lists a server it did not start: `native-control.mjs` `controlTool()` returns
+`running: null`, and `refresh()` maps that to `external: status.running ?? null` — so
+`/api/native` `external` is hard-coded `null` and a background server is invisible no
+matter how it was started. Measured on this host with a server resident on 18500:
+`{"external": null, "instances": []}`. The `model-providers.json` bridge this plugin also
+writes therefore surfaces the model as an *API connection* in Settings → Models, not as a
+loaded model.
+
+**The `app-N` slots are the app's, not ours.** `loadEngine` takes the first free
+`app-<slot>` and `requireFreeSlot` refuses a load while another session holds it. A
+headless `runtime start` on one therefore both squats the slot the GUI needs — its Load
+then answers *"Another Strata session may be using this model slot"* — and produces a
+server the GUI cannot list. `_pick_profile` / `_dashboard_profile` exclude `app-*` from
+headless selection; with nothing else startable the plugin provisions its own profile
+rather than borrowing the GUI's.
+
+**Headless fallback:** with the app closed (or running without the opt-in, which the chip
+says out loud), the start runs `strata runtime start` for the saved profile — engine on
+its run config's port, engine-level `/v1/unload`. A headless start is *not* a fallback for
+a load the app **refused**: that would put up a server the GUI cannot see (and, for a
+model the app does not have, a *different* model) behind a failed pick, so a refusal is
+reported with the app's own words instead.
 
 | Problem | Fix |
 |---|---|
 | The served model id disappears from / goes stale in the picker | Mirror the server's `/v1/models` into `providers.strata` (`models`, `model`, `context_length`) |
-| A turn fails with a connection error because nothing listens | Start the model through the desktop app (GUI-visible, tray) or `strata runtime start` |
-| The app GUI does not know a model Hermes started headlessly | App-first: the app starts it, so its state is always its own |
+| A turn fails with a connection error because nothing listens | Load it through the running Strata app (GUI-visible), or `strata runtime start` when the app is closed |
+| The Strata GUI does not show a model Hermes started | GUI-owned load: the app starts and tracks the instance, so its state is always its own. A packaged GUI *cannot* list a server it did not start (`external` is hard-coded `null`) |
+| The GUI's own Load refuses with "another Strata session may be using this model slot" | A headless start squatted one of the app's `app-N` slots; headless selection now excludes them |
 | A failed local call reads as a bare "connection refused" | `transform_api_error_classification` attaches Strata's own reason and the next step |
 
 ## What it talks to (all of it Strata's own surface)
@@ -63,10 +73,12 @@ model.
 | `POST /api/native/instances/<id>/unload` | free the app's own instance |
 | `POST /api/models/unload` | the app's general unload |
 
-The app host API (47831) challenges browser requests only (Origin / Sec-Fetch-Site);
-server-side callers pass (`request-guard.mjs`, rule 4). The app strips `STRATA_API_KEY`
-from the engines it starts and gives each instance a per-instance key — which is exactly
-why inference should target the app host gateway, not a specific engine port.
+The app host API (47831) is in **strict** mode when the shell started it: `GET` is open,
+but every state change from a non-browser peer must carry `x-strata-token` from
+`STRATA_API_TOKEN_FILE` (`request-guard.mjs`, rule 4) — without it, `403 bad-token`.
+Reads (`GET /api/native`) need no token, which is why `gui_serving()` works for status
+even without the opt-in. The app writes each instance's key from `store.serving.apiKey`,
+the same serving key Hermes sends, so a GUI-owned instance needs no key exchange.
 
 `strata launch --status`, `strata profile list --output json` and `strata runtime start`
 are the documented CLI calls used for discovery, cleanup and the headless fallback.
@@ -84,21 +96,24 @@ All optional, under `plugins.entries.strata-lifecycle.settings`:
 | `key_env` | from that block | Env var holding the Strata API key |
 | `autostart` | `true` | Start the saved profile on demand |
 | `sync_models` | `true` | Keep `models`, `model` and `context_length` in sync with the server |
-| `unload_on_switch` | `true` | Free VRAM when a turn runs on another provider |
-| `prefer_app` | `false` | Headless `runtime start` only (no app spawned; the app reports the loaded model under `external` when opened later). `true` = start THROUGH the desktop app (minimized, tray-resident; its GUI then owns the instance) |
-| `profile` | auto | Saved Strata profile to start (configured -> the app's startable `app-*` -> ours -> the only startable one) |
+| `profile` | auto | Saved Strata profile for the **headless fallback** (configured -> ours -> the only startable non-`app-*` one). The app's `app-N` slots are never chosen headlessly |
 | `provision_profile` | `hermes` | Name of the profile saved from an installed run config when nothing startable exists |
 | `strata_home` | auto | A non-default Strata install root |
 
-## Headless: no desktop app
+## Headless fallback: no desktop app
 
-Nothing in the start path needs `strata-desktop.exe`. The plugin spawns Strata's own
-documented CLI, `strata runtime start --profile <p>`, which starts the profile under a new
-owner host -- "a background service: it is not tied to the terminal or the process that ran
-this command" (`strata_control/runtime.py`). The app's `--die-with-pid` tie is only what
-the app passes; the plugin never passes it, never launches the app binary, and never shows
-a window. With the app closed the app-ownership check reads 0 and the automatic unload is
-allowed too.
+The fallback needs no `strata-desktop.exe`. The plugin spawns Strata's own documented CLI,
+`strata runtime start --profile <p>`, which starts the profile under a new owner host --
+"a background service: it is not tied to the terminal or the process that ran this command"
+(`strata_control/runtime.py`). The plugin never passes `--die-with-pid`, never launches the
+app binary and never shows a window.
+
+What that costs, stated plainly: **the packaged GUI cannot see this server.** Its
+`/api/native` `external` list is hard-coded `null`, so a headless load shows up nowhere in
+the app -- and if the profile chosen happens to be one of the app's `app-N` slots, the
+GUI's own Load is then refused. That is why the GUI-owned path is the default and why
+headless selection excludes `app-*` entirely. With the app closed the app-ownership check
+reads 0 and the automatic unload is allowed too.
 
 ### It follows Strata's current model -- no profile to make
 
@@ -116,10 +131,11 @@ disk, or the app was closed on a fresh install) the plugin binds its own profile
    now selected. Both are documented CLI commands.
 4. `strata runtime start --profile hermes` -> serves the selected model.
 
-So switching models in Strata is picked up on the next cold start, and `app-1` (the app's
-own profile) is still preferred whenever it can start. Only when **no installed model
-exists at all** does the plugin decline, saying exactly that (`no Strata model to start:
-no installed model found`).
+So switching models in Strata is picked up on the next cold start. The app's own `app-1`
+profile is **never** chosen here even when it can start: those slots belong to the GUI
+(see above), so a headless start on one locks the GUI out of its own Load. Only when **no
+installed model exists at all** does the plugin decline, saying exactly that (`no Strata
+model to start: no installed model found`).
 
 Measured on this host with the app closed and a CLI-installed model: the spawned server
 answered `/health` on **8080** 40 s after the spawn, reporting
@@ -179,7 +195,7 @@ the first turn. Hermes has no hook for a main-model assignment (the picker only 
 `config.yaml`'s `model:` block), so the long-lived Hermes process (`gateway` / `serve`) runs
 a watcher: one `stat` of the config file every 1.5 s, and when the signature changes to a
 selection that belongs to Strata (provider slug, or the endpoint), the watcher runs the same
-start path as the hook with the selected model id — app first, headless as fallback. The
+start path as the hook with the selected model id — GUI-owned first, headless as fallback. The
 selection present at plugin load is the baseline, so a plain Hermes boot with Strata already
 selected does not grab VRAM; `autostart: false` keeps the watcher quiet as well. A pick
 that arrives while the previous load is still starting is queued (latest selection wins),
@@ -195,9 +211,10 @@ refreshes the agent half, but FastAPI routes already mounted for `/api/plugins/*
 to the module loaded when the gateway started. After editing `dashboard/plugin_api.py` (or
 a shared module it imports), either POST the plugin activation endpoint
 (`/api/dashboard/agent-plugins/activate`, authorized by the backend session token) or restart
-the gateway. The dashboard half loads `strata_launch.py` / `strata_app.py` fresh on each
-import, so a remount picks up the current readiness and park rules instead of the copy left
-in `sys.modules`.
+the gateway. The dashboard half loads `strata_launch.py` / `strata_catalog.py` /
+`strata_app.py` fresh on each import, so a remount picks up the current code instead of the
+copy left in `sys.modules`. The **agent** half is different: the running gateway holds the
+first copy it imported, so an edit to `__init__.py` needs a gateway restart to take effect.
 
 ## Why the picker needs the sync
 
@@ -248,16 +265,18 @@ One chip in `statusBar.right`: `Strata <model>`, `Strata idle`, `Strata off`, or
   plus whatever `providers.strata` declares. Tier run configs of the same model
   (`-compact`, `-balanced`, `-ultra`) collapse into the declared row, so the one model is
   listed once, not once per tier; a different installed model still gets its own row. Each
-  row carries the action for that model: the loaded model's row is **Unload** (`POST
-  /v1/unload`, freeing VRAM now, whoever owns the runtime); every other row is **Load**
-  (`POST /v1/load` for that id, which starts Strata headlessly first if nothing is
-  running). The working row spins, and a phase line below reports `Starting Strata…` →
-  `Waiting for Strata…` → `Loading <model>…`. A row's tooltip carries the full model id
-  (the row label itself is truncated to one line). There is no separate Load/Unload
-  control anywhere else in the menu.
-- **Unload when a turn uses another provider** — toggles `unload_on_switch`. The automatic
-  path stays gated on app ownership; the manual Unload does not, because freeing memory is
-  the point.
+  row carries the action for that model: the loaded model's row is **Unload** (through the
+  app when the app owns the instance, so its record does not stay "ready" over freed VRAM;
+  otherwise `POST /v1/unload`); every other row is **Load** (`POST /v1/load` for that id,
+  which asks the running Strata app to load it and falls back to `strata runtime start`
+  only when the app is closed). The working row spins, and a phase line below reports
+  `Starting Strata…` → `Waiting for Strata…` → `Loading <model>…`. A row's tooltip carries
+  the full model id (the row label itself is truncated to one line). There is no separate
+  Load/Unload control anywhere else in the menu.
+
+There is **no toggle** for unloading on a provider switch: it is the fixed constant
+`UNLOAD_ON_SWITCH = True`, and `POST /settings` drops a stale client's `unload_on_switch`
+without writing it. `autostart` is the only setting the chip writes.
 
 Failures surface as a short line under the toggle (a refused unload, a start error with
 Strata's own reason, or the "window below Hermes' 64K floor" warning), and disappear once
@@ -295,7 +314,7 @@ behaviour is unchanged.
 
 ```bash
 cd "$HERMES_HOME/plugins/strata-lifecycle"
-python tests_regress.py          # 284 checks, exit 1 on any failure
+python tests_regress.py          # 367 checks, exit 1 on any failure
 ```
 
 Offline: stubbed config, stubbed HTTP, stubbed process spawning. It never starts, stops or
@@ -308,13 +327,14 @@ strata-lifecycle/
   plugin.yaml                agent half manifest
   __init__.py                hooks: autostart, catalog sync, unload-on-switch, classification
   strata_launch.py           install discovery, CLI argv/env, hidden spawn, port probe
+  strata_app.py              the running app's host API: token file, GUI-owned load/unload
   strata_catalog.py          chat-vs-image filter and served-context reader (shared)
   desktop/plugin.js          statusbar chip
   dashboard/plugin_api.py    /status, /load, /unload, /settings
   dashboard/manifest.json    api wiring; tab.hidden because the UI is the chip
   tests_regress.py           regression suite
   _runtime.json              agent -> dashboard diagnostics (created at runtime)
-  _settings_override.json    dashboard -> agent toggles (created at runtime)
+  _settings_override.json    dashboard -> agent settings (created at runtime; gitignored)
   _strata_start.log          the runtime-start child's output, read back for real reasons
 ```
 
@@ -326,9 +346,10 @@ strata-lifecycle/
   `billing_base_url = http://127.0.0.1:18500/v1`.
 - The catalog sync wrote `models`, `model` and `context_length` into `config.yaml` from the
   live server; the picker reports the provider with `authenticated: true`.
-- Autostart against the real install spawned `strata runtime start --profile app-1`, and
-  its refusal (`cannot read run config (FileNotFoundError)`) reached both the turn error
-  message and the chip's diagnostics.
+|- *(Historical, superseded by v1.7.0.)* Autostart once spawned `strata runtime start
+  --profile app-1`, and its refusal (`cannot read run config (FileNotFoundError)`) reached
+  both the turn error message and the chip's diagnostics. Headless selection now excludes
+  `app-*`, so that spawn can no longer happen.
 - The desktop-app guard read `strata-desktop.exe` (pid present) and skipped the automatic
   unload, as designed.
 - Headless with the app closed (no `strata-desktop` process): the plugin provisioned the
@@ -343,3 +364,32 @@ strata-lifecycle/
   `/health` reported `model: glimmer-gsq-rco-iq3_s, max_context: 524288` on 8080 and a real
   `hermes chat` turn on provider `strata` answered `OK` in 23.6 s (cold, system prompt
   included).
+
+### v1.7.0 — why a headless load is invisible, and what the GUI path costs
+
+- **The packaged GUI cannot list a server it did not start.** With an engine resident on
+  `127.0.0.1:18500` answering `/health` (`loaded: true`,
+  `model: glimmer-gsq-rco-chips-iq3_s`), `GET /api/native` on the running app returned
+  `{"available": true, "external": null, "instances": []}`. `native-control.mjs`
+  `controlTool()` returns `running: null` and `refresh()` maps that to
+  `external: status.running ?? null`, so the field is hard-coded `null` in this build — no
+  headless load can ever appear there. This is the measured cause of the reported symptom.
+- **The shell-started host is in strict mode.** `POST /api/native/operations` without a
+  token answered `403 {"code":"bad-token"}`; with the token from
+  `STRATA_API_TOKEN_FILE` the same request reached operation dispatch and answered
+  `400 {"error":"Choose a supported native operation."}` — i.e. authenticated. Setting
+  `STRATA_API_TOKEN_FILE` at user level and restarting the app once made the host write the
+  file (65 bytes), which also confirms the shell forwards the variable to its node host.
+- **A GUI-owned instance needs no key exchange.** All five
+  `~/.strata/data/native-instances/*.json` carry an `api_key` whose SHA-256 matches
+  `store.serving.apiKey`, and that is the same key Hermes already sends — so the instance
+  the app starts is reachable with the configured `STRATA_API_KEY` unchanged.
+- **The headless fallback squats the GUI's own slot.** A stale `strata runtime start`
+  (host pid whose parent had exited — the CLI signature, not a GUI child) held profile
+  `app-1` at state `ready` on 18500 while `--profile hermes` was `stopped`, and the GUI
+  still reported `instances: []`. Because `loadEngine` takes the first free `app-<slot>`
+  and `requireFreeSlot` refuses while another session holds it, that record locks the GUI
+  out of its own Load. Headless selection now excludes `app-*`.
+- **Not verified end to end:** an actual GUI-owned load. That needs a gateway restart (the
+  agent half is held by the running process) plus a real model load, which is left to the
+  user rather than spent as a diagnostic.
