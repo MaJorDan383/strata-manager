@@ -306,6 +306,44 @@ def hidden_popen_kwargs() -> dict:
     return kwargs
 
 
+def desktop_app_exe(home: Path | None) -> Path | None:
+    """The Strata desktop app executable that ships beside the CLI in *home*."""
+    if home is None:
+        return None
+    for name in ("strata-desktop.exe", "strata-desktop"):
+        cand = home / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def spawn_desktop_app(exe: Path) -> tuple[bool, str]:
+    """Launch the Strata desktop app detached, with its own normal window.
+
+    Only the pane bar's Open button calls this (a user click asking for the app
+    window), so the child is NOT hidden/minimized. ``cwd`` is the install root
+    so the app resolves its bundled resources.
+    """
+    if not exe.is_file():
+        return False, f"Strata desktop app not found: {exe}"
+    kwargs: dict = {
+        "cwd": str(exe.parent),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen([str(exe)], **kwargs)
+        return True, ""
+    except Exception as exc:  # health: allow BLE001
+        return False, f"{type(exc).__name__}: {exc}"[:300]
+
+
 def port_open(host: str, port: int, timeout: float = 0.35) -> bool:
     """Is *anything* listening on host:port, regardless of what it answers?
 

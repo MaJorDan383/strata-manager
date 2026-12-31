@@ -10,9 +10,8 @@
  * Apply / Reload button (amber pill = staged, green = applied). Engine config
  * edits the profile's run-config args and restarts the engine once, reloading
  * the resident model if there was one.
- * The status-bar button tints faint green (loaded), yellow (loading) or
- * purple (idle/unloaded).
- *
+ * The status-bar button tints faint green (loaded) or yellow (loading);
+ * idle and off are untinted.
  * Picker auto-load: selecting a Strata model in the Hermes model picker starts
  * the engine (POST /load). The web UI lives only in the right-column sidebar
  * pane (hide-only chrome, so closing it never disables the plugin), toggled
@@ -87,10 +86,11 @@ function label(state) {
   return 'Strata idle'
 }
 
-function WebUiBar({ title, root, onReload, logTag }) {
+function WebUiBar({ title, root, onReload, onOpen, logTag }) {
   // The contained pane's top of frame — a slim "tools tab" header above the
   // iframe (same style as the chip popups: thin borders, compact pills), so
-  // the pane reads as a window, not a bare page. Reload re-fetches /webui.
+  // the pane reads as a window, not a bare page. Reload re-fetches /webui;
+  // Open launches the engine's desktop app exe via POST /open.
   const btn = {
     fontSize: 12, padding: '2px 8px', borderRadius: 6, cursor: 'pointer',
     border: '1px solid rgba(127,127,127,0.3)', background: 'rgba(127,127,127,0.06)',
@@ -124,7 +124,7 @@ function WebUiBar({ title, root, onReload, logTag }) {
       }),
       root ? jsx('button', {
         key: 'open', type: 'button', style: btn,
-        onClick: (e) => { e.stopPropagation(); e.preventDefault(); window.open(root, '_blank', 'noopener') },
+        onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (logTag) console.error(`[${logTag}] open app`); if (onOpen) onOpen() },
         children: 'Open'
       }) : null
     ]
@@ -161,6 +161,12 @@ function StrataFrame({ ctx }) {
       })
       .catch((e) => { if (aliveRef.current) setError((e && e.message) || 'Strata web UI unavailable') })
   }
+  const openApp = () => {
+    if (typeof ctx.rest !== 'function') return
+    ctx.rest('/open', { method: 'POST', timeoutMs: 15000 })
+      .then((r) => { if (r && r.ok === false) console.error('[strata-frame] open failed', (r && r.error) || '') })
+      .catch((e) => console.error('[strata-frame] open failed', (e && e.message) || e))
+  }
   useEffect(() => {
     aliveRef.current = true
     const onMsg = (e) => {
@@ -169,15 +175,6 @@ function StrataFrame({ ctx }) {
     }
     window.addEventListener('message', onMsg)
     fetchWebui()
-    // A single-tab right zone is a top-edge zone: the host draws no tabstrip
-    // and the content starts at the window top, under the min/max/close
-    // cluster. Reserve the same 48px header band Basalt's content sits
-    // below (measured: zone top 7, content top 55). Only in a top-edge
-    // zone — the full-page route already has a page header above it.
-    window.setTimeout(() => {
-      const el = rootRef.current
-      if (el && el.closest && el.closest('[data-zone-pane][data-window-top="true"]')) el.style.paddingTop = '48px'
-    }, 0)
     return () => { aliveRef.current = false; window.removeEventListener('message', onMsg) }
   }, [ctx])
   return jsx('div', {
@@ -186,7 +183,7 @@ function StrataFrame({ ctx }) {
     children: [
       jsx(WebUiBar, {
         key: 'bar', title: 'Strata', root, logTag: 'strata-frame',
-        onReload: fetchWebui
+        onReload: fetchWebui, onOpen: openApp
       }),
       html
         ? jsx('iframe', {
@@ -339,7 +336,6 @@ function StrataChip({ ctx, showPane, hidePane }) {
     queryFn: () => ctx.rest('/status'),
     refetchInterval: pollMs
   })
-  const pickedModel = useValue(host.state.model)
   // On screen = mounted AND visible (see PANE_MOUNTED note above).
   const paneVisible = useValue(PANE_VISIBLE)
   const paneMounted = useValue(PANE_MOUNTED)
@@ -353,8 +349,6 @@ function StrataChip({ ctx, showPane, hidePane }) {
   const [notice, setNotice] = useState('')
   const timerRef = useRef(null)
   const aliveRef = useRef(true)
-  const pickBaseline = useRef(null)
-  const autoLoadRef = useRef('')
   const draftInitRef = useRef(false)
 
   useEffect(() => () => {
@@ -523,39 +517,10 @@ function StrataChip({ ctx, showPane, hidePane }) {
     { value: 'false', label: 'off' }
   ]
 
-  // Hermes model-picker auto-load: a Strata pick becomes a Load. No window
-  // opens automatically — the web UI is the right-sidebar pane, toggled from
-  // the popup (or the sidebar nav / full-page route).
-  // Change-only: the mount selection is a baseline (a plugin reload must not
-  // grab VRAM), and a model already resident or loading is never re-posted.
-  useEffect(() => {
-    const picked = String(pickedModel || '').trim()
-    if (pickBaseline.current === null) { pickBaseline.current = picked; return }
-    if (!picked || picked === pickBaseline.current) return
-    pickBaseline.current = picked
-    const d = status.data || {}
-    const known = new Set([
-      ...((d.models || []).map((m) => String((m && m.id) || '').toLowerCase())),
-      String(d.default_model || '').toLowerCase(),
-      String(d.configured_model || '').toLowerCase()
-    ].filter(Boolean))
-    const p = picked.toLowerCase()
-    const isStrata = [...known].some((id) => id && (p === id || p.endsWith('/' + id) || p.includes(id)))
-    if (!isStrata) {
-      // Switching away re-arms the auto-load: picking the same Strata model
-      // again later must load once more.
-      autoLoadRef.current = ''
-      return
-    }
-    if (d.autostart === false || d.can_start === false) return
-    const resident = (d.loaded || []).map((s) => String(s).toLowerCase())
-    if (resident.some((s) => s && (s === p || p.endsWith('/' + s) || s.includes(p)))) return
-    if ((d.busy && d.busy.loading) || busyLoad) return
-    if (autoLoadRef.current === p) return
-    autoLoadRef.current = p
-    load(picked)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pickedModel])
+  // No auto-load on model pick: opening a new session/chat re-sets the host's
+  // selected model, so a pick-driven load fires even when the model is already
+  // the main one. Loads happen only from explicit UI actions (chip menu rows,
+  // pane buttons) and the Python pre_api_request hook on the first real call.
 
   const progressNote = loadInFlight
     ? (phase === 'loading' || phase === 'waiting-resident' ? `Loading ${shortModel(serverBusy.target || wantModel)}…`
@@ -565,15 +530,12 @@ function StrataChip({ ctx, showPane, hidePane }) {
     : null
 
   // Status-bar tint: faint green when a model is loaded, yellow while
-  // loading, purple when the server is up but idle (unloaded), no tint
-  // when the server is off.
+  // loading, no tint otherwise (idle or server off).
   const chipTint = loadInFlight || busy || configBusy
     ? { backgroundColor: 'rgba(234,179,8,0.08)', boxShadow: 'inset 0 0 0 1px rgba(234,179,8,0.35)' }
     : resident
       ? { backgroundColor: 'rgba(34,197,94,0.07)', boxShadow: 'inset 0 0 0 1px rgba(34,197,94,0.32)' }
-      : up
-        ? { backgroundColor: 'rgba(168,85,247,0.07)', boxShadow: 'inset 0 0 0 1px rgba(168,85,247,0.32)' }
-        : null
+      : null
 
   return jsx(DropdownMenu, {
     // Opening the menu reseeds the draft from the committed values, so
@@ -765,10 +727,35 @@ function paneContribution(ctx) {
       width: '360px',
       minWidth: '300px',
       collapsible: true,
-      hideOnly: true
+      hideOnly: true,
+      // Dock into the right-sidebar group alongside portal-overview (the same
+      // mechanism the host's own panes use, e.g. the bots pane docking to
+      // sessions). A group holding portal-overview + this pane renders as a
+      // side-panel zone: the host draws its 48px tabstrip header with the
+      // "Open in this panel" (+) and "More panel actions" (…) tools, exactly
+      // like Basalt's pane. Without a dock, a lone pane lands in its own
+      // zone, which gets only a Minimize button.
+      dock: { pane: 'portal-overview', pos: 'center', enforce: true }
     },
     render: () => jsx(StrataFrame, { ctx })
   }
+}
+
+// Single-tab right zones only draw the host tabstrip when the zone holds
+// 2+ shown panes (Basalt's zone does; a lone Strata/Unsloth pane does not),
+// so a single engine pane starts under the min/max/close cluster with no
+// header. The host's tabStripDefault setting ('auto'|'always'|'never',
+// localStorage-backed persistent atom) decides; 'always' gives every
+// single-tab zone the same 48px header Basalt's content sits below. Set it
+// once at register; the atom re-reads on a storage event, so it applies
+// without a reload.
+function ensureTabStripDefault() {
+  try {
+    if (localStorage.getItem('hermes.desktop.tabStripDefault') !== 'always') {
+      localStorage.setItem('hermes.desktop.tabStripDefault', 'always')
+      window.dispatchEvent(new StorageEvent('storage', { key: 'hermes.desktop.tabStripDefault', newValue: 'always' }))
+    }
+  } catch { /* localStorage unavailable — the pane keeps its own bar */ }
 }
 
 export default {
@@ -776,6 +763,7 @@ export default {
   name: 'Strata',
   defaultEnabled: true,
   register(ctx) {
+    ensureTabStripDefault()
     const style = document.createElement('style')
     style.textContent = CHIP_CSS
     document.head.append(style)
@@ -807,7 +795,22 @@ export default {
         /* the host already took the contribution down */
       }
     }
+
+    const dumpStrip = (tag) => {
+      try {
+        const strips = [...document.querySelectorAll('[data-zone-tabstrip]')].map((el) => {
+          const r = el.getBoundingClientRect()
+          const btns = [...el.querySelectorAll('button')].map((b) => {
+            const br = b.getBoundingClientRect()
+            return { al: b.getAttribute('aria-label') || b.title || '', text: (b.textContent || '').trim().slice(0, 24), x: Math.round(br.x), w: Math.round(br.width) }
+          })
+          return { top: Math.round(r.top), left: Math.round(r.left), w: Math.round(r.width), h: Math.round(r.height), text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120), btns }
+        })
+        console.error('[strip-dump ' + tag + ']', JSON.stringify({ ls: localStorage.getItem('hermes.desktop.tabStripDefault'), strips }))
+      } catch (err) { console.error('[strip-dump ' + tag + '] err', String(err)) }
+    }
     const showPane = () => {
+      window.setTimeout(() => dumpStrip('strata-show'), 1500)
       ctx.storage.set(PANE_HIDDEN_KEY, false)
       mountPane()
       if (typeof host.revealPane === 'function') {
@@ -835,5 +838,17 @@ export default {
     ctx.register({ id: 'strata-chip', area: 'statusBar.right', order: 33, render: () => jsx(StrataChip, { ctx, showPane, hidePane }) })
     ctx.register({ id: 'strata-frame', area: ROUTES_AREA, data: { path: PATH }, render: () => jsx(StrataFrame, { ctx }) })
     ctx.register({ id: 'strata-nav', area: SIDEBAR_NAV_AREA, data: { path: PATH, label: 'Strata', codicon: 'server-process' } })
+    // One-shot zone-structure probe (temporary): what zones, strips and
+    // iframe homes exist right now, in this order.
+    window.setTimeout(() => {
+      try {
+        const r = (el) => { const b = el.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.left), Math.round(b.width), Math.round(b.height)] }
+        const zones = [...document.querySelectorAll('[data-zone-pane]')].map((el) => ({ id: el.getAttribute('data-zone-pane'), top: el.getAttribute('data-window-top'), rect: r(el), kids: el.children.length }))
+        const strips = [...document.querySelectorAll('[data-zone-tabstrip], [data-panel-page-header]')].map((el) => ({ sel: el.hasAttribute('data-zone-tabstrip') ? 'tabstrip' : 'page-header', rect: r(el), text: (el.textContent || '').slice(0, 60) }))
+        const frames = [...document.querySelectorAll('iframe')].map((el) => ({ title: el.title, rect: r(el), zone: (el.closest('[data-zone-pane]') || {}).getAttribute ? el.closest('[data-zone-pane]').getAttribute('data-zone-pane') : null }))
+        console.error('[zone-probe strata]', JSON.stringify({ zones, strips, frames }))
+      } catch (err) { console.error('[zone-probe strata] err', String(err)) }
+    }, 2500)
+
   }
 }

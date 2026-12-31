@@ -13,6 +13,7 @@ Routes
 - ``POST /unload``    free VRAM now (Strata answers 409 while a request is running)
 - ``POST /settings``  toggle ``autostart`` and ``idle_minutes``
 - ``GET  /webui``     Strata's own web UI, fetched server-side with a ``<base>`` injected
+- ``POST /open``      launch Strata's desktop app (``strata-desktop.exe``)
 - ``GET  /config``    engine rows (context, slots) from the profile's run-config args
 - ``POST /config``    stage context/slots, then restart and reload if resident
 
@@ -780,7 +781,7 @@ _DASHBOARD_PROFILE_CACHE: tuple = (0.0, "", "")
 _DASHBOARD_PROFILE_TTL = 30.0
 
 
-def _dashboard_profile(home, settings: dict) -> str:
+def _dashboard_profile(home, settings: dict, want_model: str = "") -> str:
     """Saved profile for the Load button: configured, ours, or one made now.
 
     Same order as the agent half, with one difference in what "made now" means: the
@@ -788,6 +789,11 @@ def _dashboard_profile(home, settings: dict) -> str:
     config whose model is the one Hermes serves, else one whose components are present.
     ``strata profile create`` / ``strata profile use-config`` do the binding, so switching
     models in Strata is picked up without the user ever making a profile by hand.
+
+    ``want_model`` (the model the chip just asked for) wins over the provider's
+    configured model, so the headless start binds the run config the GUI saved
+    for *that* model -- its --ctx, --parallel, mmproj and sampling included --
+    not whatever the provider block happens to name.
 
     The ``app-N`` slots are never chosen (see ``_is_app_slot``): this profile feeds
     the headless ``runtime start`` the plugin uses, and starting one of the app's own
@@ -798,17 +804,17 @@ def _dashboard_profile(home, settings: dict) -> str:
     """
     global _DASHBOARD_PROFILE_CACHE
     cache_key = (str(home), str(settings.get("profile") or ""),
-                 str(settings.get("provision_profile") or ""))
+                 str(settings.get("provision_profile") or ""), str(want_model or ""))
     now = time.monotonic()
     if (_DASHBOARD_PROFILE_CACHE[0] and (now - _DASHBOARD_PROFILE_CACHE[0]) < _DASHBOARD_PROFILE_TTL
             and _DASHBOARD_PROFILE_CACHE[1] == cache_key):
         return _DASHBOARD_PROFILE_CACHE[2]
-    result = _dashboard_profile_uncached(home, settings)
+    result = _dashboard_profile_uncached(home, settings, want_model)
     _DASHBOARD_PROFILE_CACHE = (now, cache_key, result)
     return result
 
 
-def _dashboard_profile_uncached(home, settings: dict) -> str:
+def _dashboard_profile_uncached(home, settings: dict, want_model: str = "") -> str:
     configured = str(settings.get("profile") or "").strip()
     if configured:
         return configured
@@ -826,7 +832,7 @@ def _dashboard_profile_uncached(home, settings: dict) -> str:
     models = [m for m in ((payload.get("models") if ok and isinstance(payload, dict) else None)
                           or []) if isinstance(m, dict) and str(m.get("source_config") or "")
            and Path(str(m.get("source_config"))).is_file()]
-    want = str(_provider_block().get("model") or "")
+    want = str(want_model or "").strip() or str(_provider_block().get("model") or "")
     source = ""
     for entry in models:
         if want and str(entry.get("id") or entry.get("name") or "") == want:
@@ -909,7 +915,7 @@ def _load_worker(root: str, key: str, model: str, allow_start: bool) -> None:
                 _set_busy(loading=False, phase="error", error="backend is not running")
                 return
             home = _launcher().find_home(str(settings.get("strata_home") or ""))
-            profile = _dashboard_profile(home, settings)
+            profile = _dashboard_profile(home, settings, want_model=model)
             if not profile:
                 _set_busy(loading=False, phase="error",
                           error="no saved Strata profile to start")
@@ -1331,15 +1337,13 @@ window.addEventListener('load', function () {
 # iframe's own box and the header becomes a compact single row when narrow.
 _PANE_STYLE = """
 <style data-hermes-pane>
-html, body { height: 100% !important; }
+html, body { height: 100% !important; max-height: 100%; overflow: hidden !important; }
 @media (max-width: 480px) {
   .st-header { gap: 8px; padding: 6px 10px; flex-wrap: nowrap; }
-  .st-header__brand { font-size: 17px; }
-  .st-header__brand svg { width: 22px; height: 22px; }
+  .st-header__brand { font-size: 16px; }
+  .st-header__brand svg { width: 20px; height: 20px; }
   .st-tabs { margin-inline-start: 0; gap: 2px; }
-  .st-tab { min-height: 36px; padding: 0 8px; }
-  .st-tab > span { display: none; }
-  #pill-text { display: none; }
+  .st-tab { min-height: 34px; padding: 0 6px; font-size: 12px; }
 }
 </style>
 """
@@ -1425,7 +1429,25 @@ def webui() -> Any:
         html = html[:idx] + _REPORTER + html[idx:]
     else:
         html = html + _REPORTER
-    return {"ok": True, "html": html}
+    return {"ok": True, "html": html, "root": live}
+
+
+@router.post("/open")
+def open_app() -> Any:
+    """Launch the Strata desktop app (the pane bar's Open button)."""
+    pid = _desktop_app_pid(fresh=True)
+    if pid:
+        return {"ok": True, "already_running": True, "pid": pid}
+    settings = _settings()
+    launcher = _launcher()
+    home = launcher.find_home(str(settings.get("strata_home") or ""))
+    exe = launcher.desktop_app_exe(home)
+    if exe is None:
+        return {"ok": False, "error": "Strata desktop app not found"}
+    ok, err = launcher.spawn_desktop_app(exe)
+    if not ok:
+        return {"ok": False, "error": err}
+    return {"ok": True}
 
 
 # ── idle unload watcher ──────────────────────────────────────────────────────

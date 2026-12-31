@@ -1285,7 +1285,7 @@ def test_dashboard_load_worker_idle_app_host() -> None:
                              "base_url": "http://127.0.0.1:47831/v1", "key_env": "K",
                              "autostart": True, "sync_models": True,
                              "profile": "", "strata_home": ""}
-    api._dashboard_profile = lambda home, settings: "hermes"
+    api._dashboard_profile = lambda home, settings, want_model="": "hermes"
 
     def spawn(home, profile, log_path=None):
         spawned.append(profile)
@@ -2098,7 +2098,6 @@ def test_foreign_occupant_gate() -> None:
         check("foreign-occupant/no-app-spawn-path",
               not hasattr(agent, "_start_via_app")
               and not hasattr(agent, "spawn_desktop_app")
-              and not hasattr(launch, "spawn_desktop_app")
               and not hasattr(launch, "spawn_host"))
     finally:
         (agent._launcher, agent._json_get, agent._health, agent._settings,
@@ -2237,7 +2236,7 @@ def test_dashboard_webui_autostart() -> None:
                              "autostart": True, "sync_models": True,
                              "profile": "", "strata_home": ""}
     api._api_key = lambda *_: "k"
-    api._dashboard_profile = lambda home, settings: "hermes"
+    api._dashboard_profile = lambda home, settings, want_model="": "hermes"
     api._launcher = lambda: types.SimpleNamespace(
         port_open=lambda host, port, timeout=0: str(port) in state["healthy"],
         find_home=lambda explicit="": Path("C:/fake/Strata"),
