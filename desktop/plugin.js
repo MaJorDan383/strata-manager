@@ -345,7 +345,7 @@ function StrataFrame({ ctx, onPopHide, onPopShow }) {
   })
 }
 
-function SelectRow({ icon, label, value, appliedValue, options, onChange, disabled, title, single, vertical, rectangular, divider }) {
+function SelectRow({ icon, label, value, appliedValue, options, onChange, disabled, title, single, horizontal, rectangular, divider }) {
   // Pill-button row: plain <button>s (proven peripheral-vision pattern) —
   // always pass children inside the props object, never as a bare
   // third-array argument to jsx(), which the packaged Electron app silently
@@ -391,29 +391,25 @@ function SelectRow({ icon, label, value, appliedValue, options, onChange, disabl
   // right after the label — no header row, no separate pill line, no
   // redundant current-value readout (the active pill's green state
   // carries it).
-  if (vertical) {
-    // Stacked rectangles: header row, then one full-width button per
-    // option in a column (Slots). Same draft/applied colouring as pills.
+  // Horizontal mode: icon + label, then rectangular buttons in one row,
+  // each sized tightly to its number (Slots). Wraps only if the row would
+  // overflow the menu. Same draft/applied colouring as pills.
+  if (horizontal) {
     return jsx('div', {
       title,
       style: {
+        display: 'flex', alignItems: 'center', gap: 8,
         fontSize: 13,
         opacity: disabled ? 0.55 : 1, pointerEvents: disabled ? 'none' : 'auto',
         ...dividerStyle
       },
       onPointerDown: (e) => { e.stopPropagation() },
       children: [
-        jsx('div', {
-          key: 'hd',
-          style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 },
-          children: [
-            jsx(Codicon, { key: 'ic', name: icon, className: 'shrink-0 text-xs' }),
-            jsx('span', { key: 'lb', style: { opacity: 0.85 }, children: label })
-          ]
-        }),
-        jsx('div', {
+        jsx(Codicon, { key: 'ic', name: icon, className: 'shrink-0 text-xs' }),
+        jsx('span', { key: 'lb', style: { opacity: 0.85 }, children: label }),
+        jsx('span', {
           key: 'pills',
-          style: { display: 'flex', flexDirection: 'column', gap: 4 },
+          style: { display: 'flex', flexWrap: 'wrap', gap: 4 },
           children: options.map((o) => pill(o))
         })
       ]
@@ -759,7 +755,7 @@ function StrataChip({ ctx, showPane, hidePane }) {
             appliedValue: slotsDisplay,
             options: slotOptions,
             onChange: pickSlots,
-            vertical: true,
+            horizontal: true,
             rectangular: true,
             divider: true,
             disabled: loadInFlight || busy || configBusy,
