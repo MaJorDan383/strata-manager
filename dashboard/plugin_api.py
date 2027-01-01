@@ -1263,7 +1263,10 @@ def set_config(body: _ConfigBody) -> Any:
         args = _set_arg(args, "--parallel", int(body.slots))
     cfg["args"] = args
     try:
-        prev = path.with_suffix(path.suffix + ".prev.json")
+        # Keep the previous run config inside the plugin dir, NOT beside the
+        # original: Strata scans install/*.json as model run configs and a
+        # .prev.json there shows up as a phantom second model.
+        prev = _PLUGIN_DIR / (path.name + ".prev")
         if path.is_file():
             prev.write_text(path.read_text(encoding="utf-8-sig", errors="replace"),
                             encoding="utf-8")
