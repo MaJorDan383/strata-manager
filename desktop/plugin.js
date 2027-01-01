@@ -345,7 +345,7 @@ function StrataFrame({ ctx, onPopHide, onPopShow }) {
   })
 }
 
-function SelectRow({ icon, label, value, appliedValue, options, onChange, disabled, title, single, divider }) {
+function SelectRow({ icon, label, value, appliedValue, options, onChange, disabled, title, single, vertical, rectangular, divider }) {
   // Pill-button row: plain <button>s (proven peripheral-vision pattern) —
   // always pass children inside the props object, never as a bare
   // third-array argument to jsx(), which the packaged Electron app silently
@@ -371,7 +371,7 @@ function SelectRow({ icon, label, value, appliedValue, options, onChange, disabl
       'aria-pressed': isDraft,
       onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (!isDraft) onChange(o.value) },
       style: {
-        fontSize: 11, padding: '2px 8px', borderRadius: 999, cursor: 'pointer',
+        fontSize: 11, padding: rectangular ? '4px 10px' : '2px 8px', borderRadius: rectangular ? 6 : 999, cursor: 'pointer',
         border: pending ? '1px solid rgba(74,222,128,0.5)' : isApplied ? '1px solid rgba(74,222,128,0.4)' : '1px solid rgba(127,127,127,0.35)',
         background: pending ? 'rgba(74,222,128,0.16)' : isApplied ? 'rgba(74,222,128,0.08)' : 'rgba(127,127,127,0.07)',
         color: 'inherit', font: 'inherit',
@@ -391,6 +391,34 @@ function SelectRow({ icon, label, value, appliedValue, options, onChange, disabl
   // right after the label — no header row, no separate pill line, no
   // redundant current-value readout (the active pill's green state
   // carries it).
+  if (vertical) {
+    // Stacked rectangles: header row, then one full-width button per
+    // option in a column (Slots). Same draft/applied colouring as pills.
+    return jsx('div', {
+      title,
+      style: {
+        fontSize: 13,
+        opacity: disabled ? 0.55 : 1, pointerEvents: disabled ? 'none' : 'auto',
+        ...dividerStyle
+      },
+      onPointerDown: (e) => { e.stopPropagation() },
+      children: [
+        jsx('div', {
+          key: 'hd',
+          style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 },
+          children: [
+            jsx(Codicon, { key: 'ic', name: icon, className: 'shrink-0 text-xs' }),
+            jsx('span', { key: 'lb', style: { opacity: 0.85 }, children: label })
+          ]
+        }),
+        jsx('div', {
+          key: 'pills',
+          style: { display: 'flex', flexDirection: 'column', gap: 4 },
+          children: options.map((o) => pill(o))
+        })
+      ]
+    })
+  }
   if (single) {
     return jsx('div', {
       title,
@@ -731,7 +759,8 @@ function StrataChip({ ctx, showPane, hidePane }) {
             appliedValue: slotsDisplay,
             options: slotOptions,
             onChange: pickSlots,
-            single: true,
+            vertical: true,
+            rectangular: true,
             divider: true,
             disabled: loadInFlight || busy || configBusy,
             title: 'Parallel request slots (--parallel). Staged — Apply & Reload edits the run config and restarts the engine.'
