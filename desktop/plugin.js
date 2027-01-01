@@ -12,8 +12,11 @@
  * the resident model if there was one.
  * The status-bar button tints faint green (loaded) or yellow (loading);
  * idle and off are untinted.
- * Picker auto-load: selecting a Strata model in the Hermes model picker starts
- * the engine (POST /load). The web UI lives only in the right-column sidebar
+ * No picker auto-load: opening a new session/chat re-sets the host's
+ * selected model, so a pick-driven load fires even when the model is
+ * already the main one. Loads happen only from explicit UI actions
+ * (chip menu rows, pane buttons) and the Python pre_api_request hook
+ * on the first real call. The web UI lives only in the right-column sidebar
  * pane (hide-only chrome, so closing it never disables the plugin), toggled
  * from the chip popup; it is also available as a full-page route and a
  * sidebar nav entry. Mirrors the peripheral-vision pane seams and the
@@ -30,11 +33,10 @@ import { jsx } from 'react/jsx-runtime'
 const {
   cn, Codicon, DropdownMenu, DropdownMenuContent, DropdownMenuItem,
   DropdownMenuSeparator, DropdownMenuTrigger,
-  ROUTES_AREA, SIDEBAR_NAV_AREA, PANES_AREA, useQuery, useValue, host, atom
+  PANES_AREA, useQuery, useValue, host, atom
 } = sdk
 
 const ID = 'strata-lifecycle'
-const PATH = '/strata'
 const POLL_MS = 3000
 const BUSY_POLL_MS = 1000
 const DOWN_POLL_MS = 2000
@@ -82,17 +84,27 @@ function label(state) {
   if (!state || state.ok === false) return 'Strata ?'
   if (!state.server_up) return 'Strata off'
   const m = state.loaded && state.loaded[0]
-  if (m) return `Strata: ${shortModel(m)}`
+  if (m) {
+    // Decode speed wins while generating; otherwise show the prefill rate.
+    // Suffix marks the phase: D = decoding, P = prefilling.
+    const speed = typeof state.tps === 'number' && state.tps > 0
+      ? ` ${Math.round(state.tps)}t/s D`
+      : typeof state.prefill_tps === 'number' && state.prefill_tps > 0
+        ? ` ${Math.round(state.prefill_tps)}t/s P`
+        : ''
+    return `Strata${speed}`
+  }
   return 'Strata idle'
 }
 
-function WebUiBar({ title, root, onReload, onOpen, logTag }) {
-  // The contained pane's top of frame — a slim "tools tab" header above the
-  // iframe (same style as the chip popups: thin borders, compact pills), so
-  // the pane reads as a window, not a bare page. Reload re-fetches /webui;
-  // Open launches the engine's desktop app exe via POST /open.
+function WebUiBar({ root, onOpen, onPopToggle, popped, logTag }) {
+  // The contained pane's bottom bar: a slim footer below the webview
+  // (same style as the chip popups — thin borders, compact pills).
+  // Pop out opens the guest URL in a detached, resizable OS window via
+  // the guest's window.open (allowpopups); Pop back closes it. Open
+  // launches the desktop app exe via POST /open.
   const btn = {
-    fontSize: 12, padding: '2px 8px', borderRadius: 6, cursor: 'pointer',
+    fontSize: 11, padding: '2px 8px', borderRadius: 999, cursor: 'pointer',
     border: '1px solid rgba(127,127,127,0.3)', background: 'rgba(127,127,127,0.06)',
     color: 'inherit', font: 'inherit'
   }
@@ -100,7 +112,7 @@ function WebUiBar({ title, root, onReload, onOpen, logTag }) {
     style: {
       flexShrink: 0, display: 'flex', alignItems: 'center', gap: 8,
       minHeight: 30, padding: '3px 8px', fontSize: 12,
-      borderBottom: '1px solid rgba(127,127,127,0.22)',
+      borderTop: '1px solid rgba(127,127,127,0.22)',
       background: 'rgba(127,127,127,0.05)'
     },
     children: [
@@ -111,17 +123,12 @@ function WebUiBar({ title, root, onReload, onOpen, logTag }) {
           background: root ? '#22c55e' : 'rgba(127,127,127,0.5)'
         }
       }),
-      jsx('span', { key: 'title', style: { fontWeight: 600, whiteSpace: 'nowrap' }, children: title }),
-      root ? jsx('span', {
-        key: 'url', title: root,
-        style: { opacity: 0.6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 },
-        children: root
-      }) : jsx('span', { key: 'url', style: { opacity: 0.6, flex: 1 }, children: 'starting…' }),
-      jsx('button', {
-        key: 'reload', type: 'button', style: btn,
-        onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (logTag) console.error(`[${logTag}] reload`); onReload() },
-        children: 'Reload'
-      }),
+      jsx('span', { key: 'spacer', style: { flex: 1 } }),
+      onPopToggle ? jsx('button', {
+        key: 'popout', type: 'button', style: btn,
+        onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (logTag) console.error(`[${logTag}] ${popped ? 'pop back' : 'pop out'}`); onPopToggle() },
+        children: popped ? 'Pop back' : 'Pop out'
+      }) : null,
       root ? jsx('button', {
         key: 'open', type: 'button', style: btn,
         onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (logTag) console.error(`[${logTag}] open app`); if (onOpen) onOpen() },
@@ -131,33 +138,31 @@ function WebUiBar({ title, root, onReload, onOpen, logTag }) {
   })
 }
 
-function StrataFrame({ ctx }) {
-  // Strata's own web UI, fetched server-side via /webui and rendered with
-  // srcDoc. A direct iframe to the engine root fails: the desktop renderer
-  // runs at file://, which the engine's frame-ancestors CSP rejects, so
-  // Chromium parks on chrome-error://. The /webui route injects
-  // <base href="http://127.0.0.1:PORT/">, so the page's relative assets and
-  // api/* fetches still resolve against the engine. No sandbox attr:
-  // srcDoc inherits the parent origin, so localStorage works. Loopback-only.
-  // The pane carries the same "tools tab" header above the iframe as the
-  // other lifecycle panes (WebUiBar).
-  const [html, setHtml] = useState(null)
+function StrataFrame({ ctx, onPopHide, onPopShow }) {
+  // Strata's own web UI in a <webview> — a real top-level browsing
+  // context, exactly like a browser tab. A direct iframe to the engine
+  // root fails: the desktop renderer runs at file://, which the
+  // engine's frame-ancestors CSP rejects. A webview has no document
+  // ancestor, so the framing headers don't apply. ctx.rest('/webui')
+  // still runs first: it starts the headless backend and returns the
+  // root URL to load. Loopback-only, no key.
+  const logTag = 'strata-frame'
   const [root, setRoot] = useState('')
   const [error, setError] = useState('')
+  const [popped, setPopped] = useState(false)
   const aliveRef = useRef(true)
-  const rootRef = useRef(null)
-  const fetchWebui = () => {
+  const guestHostRef = useRef(null)
+  const frameRef = useRef(null)
+  const fetchRoot = () => {
     if (typeof ctx.rest !== 'function') { setError('no ctx.rest'); return }
-    setHtml(null); setRoot(''); setError('')
+    setRoot(''); setError('')
     // Engine start on open can take up to the backend's 90s wait; the
     // fetch must outlast it or the pane reports an error on a healthy start.
     ctx.rest('/webui', { timeoutMs: 120000 })
       .then((r) => {
         if (!aliveRef.current) return
-        if (r && r.ok && typeof r.html === 'string') {
-          setHtml(r.html)
-          if (typeof r.root === 'string') setRoot(r.root)
-        } else setError((r && r.error) || 'Strata web UI unavailable')
+        if (r && r.ok && typeof r.root === 'string') setRoot(r.root)
+        else setError((r && r.error) || 'Strata web UI unavailable')
       })
       .catch((e) => { if (aliveRef.current) setError((e && e.message) || 'Strata web UI unavailable') })
   }
@@ -168,35 +173,174 @@ function StrataFrame({ ctx }) {
       .catch((e) => console.error('[strata-frame] open failed', (e && e.message) || e))
   }
   useEffect(() => {
+    // Create the webview imperatively: React sets props after the
+    // element is inserted, but Electron reads `allowpopups` at attach
+    // — a React prop lands too late and the guest's window.open stays
+    // denied. Setting every attribute before appendChild makes
+    // pop-out work.
+    const hostEl = guestHostRef.current
+    if (!hostEl || !root) return undefined
+    const el = document.createElement('webview')
+    el.setAttribute('src', root)
+    el.setAttribute('partition', 'persist:strata')
+    el.setAttribute('webpreferences', 'contextIsolation=yes,nodeIntegration=no,sandbox=yes')
+    el.setAttribute('allowpopups', 'true')
+    el.setAttribute('title', 'Strata')
+    el.style.flex = '1'
+    el.style.width = '100%'
+    el.style.minHeight = '0'
+    el.style.border = 'none'
+    el.style.display = 'block'
+    el.style.background = 'transparent'
+    frameRef.current = el
+    hostEl.appendChild(el)
+    const done = () => {
+      console.error(`[${logTag}]`, JSON.stringify({ event: 'did-finish-load', root }))
+      // Open on the Monitor tab: Strata's UI is one page (no /monitor
+      // route), the monitor is a tab (id="tab-btn-monitor"). Click it
+      // once the view is ready; retry briefly in case scripts lag.
+      const openMonitor = () => {
+        try {
+          const b = el.executeJavaScript(`(function(){
+              var t = document.getElementById('tab-btn-monitor');
+              if (t) { t.click(); return 'clicked'; }
+              return 'no-tab';
+            })()`)
+          Promise.resolve(b).then((r) => {
+            if (r === 'no-tab') window.setTimeout(() => { try { el.executeJavaScript(`(function(){ var t = document.getElementById('tab-btn-monitor'); if (t) t.click(); return 'retry'; })()`).catch(() => {}) } catch { /* guest gone */ } }, 1500)
+          }).catch(() => {})
+        } catch { /* guest gone */ }
+      }
+      window.setTimeout(openMonitor, 800)
+      // The guest BrowserView latches the element's size at attach and
+      // does not re-sync when the flex layout later stretches it. A
+      // display toggle forces a bounds re-measure.
+      window.setTimeout(() => {
+        try {
+          el.style.display = 'none'
+          requestAnimationFrame(() => { el.style.display = '' })
+        } catch (e) { console.error(`[${logTag} resize]`, ((e && e.message) || e)) }
+      }, 400)
+    }
+    const failed = (e) => console.error(`[${logTag}]`, JSON.stringify({ event: 'did-fail-load', root, code: e && e.errorCode, desc: e && e.errorDescription }))
+    el.addEventListener('did-finish-load', done)
+    el.addEventListener('did-fail-load', failed)
+    return () => {
+      el.removeEventListener('did-finish-load', done)
+      el.removeEventListener('did-fail-load', failed)
+      try { el.remove() } catch { /* already detached */ }
+      if (frameRef.current === el) frameRef.current = null
+    }
+  }, [root])
+  const popToggle = () => {
+    const el = frameRef.current
+    if (!el || !root) { console.error(`[strata-frame] pop out skipped`, JSON.stringify({ hasEl: Boolean(el), hasRoot: Boolean(root) })); return }
+    if (popped) { Promise.resolve(el.executeJavaScript(`(function(){
+          var w = window.__hermesPopup;
+          if (w) { try { w.close(); } catch (e) {} }
+          return w ? String(w.closed) : 'none';
+        })()`))
+        .then((r) => console.error(`[strata-frame] pop back result`, r))
+        .catch((e) => console.error(`[strata-frame] pop back failed`, ((e && e.message) || e)))
+      // Popup closed: back to the sidebar — un-hide and reveal by PANE_ID.
+      setPopped(false)
+      if (typeof onPopShow === 'function') { onPopShow() }
+      return
+    }
+    // The guest's window.open (allowpopups, set before attach) opens a
+    // detached, resizable BrowserWindow. The embedder's `new-window`
+    // event does not fire in this Electron build, so track the popup
+    // from the guest: stash the proxy, give the popup its own Pop back
+    // button, and poll `closed` to flip the bar back.
+    // Pop out happens FIRST; hiding the pane unmounts the webview's
+    // React tree, so once the popup is open, hide the pane below.
+    Promise.resolve(el.executeJavaScript(`(function(){
+        var w = window.open(${JSON.stringify(root)}, '_blank', 'width=1000,height=800');
+        if (!w) return JSON.stringify({ opened: false });
+        window.__hermesPopup = w;
+        var inject = function(){
+          try {
+            if (w.document && w.document.getElementById && w.document.getElementById('__hermes-popback')) return;
+            if (!w.document || !w.document.body) return;
+            // Land on the Monitor tab, like the contained pane does.
+            try { var t = w.document.getElementById('tab-btn-monitor'); if (t) t.click(); } catch (e) {}
+            var b = w.document.createElement('button');
+            b.id = '__hermes-popback';
+            b.textContent = 'Pop back';
+            b.style.cssText = 'position:fixed;top:10px;right:10px;z-index:9999;padding:4px 10px;border-radius:6px;border:1px solid rgba(127,127,127,.4);background:rgba(30,30,30,.85);color:#eee;font:12px system-ui,sans-serif;cursor:pointer;';
+            b.addEventListener('click', function(){ w.close(); });
+            w.document.body.appendChild(b);
+          } catch (e) { /* guest not ready */ }
+        };
+        try {
+          if (w.document && w.document.readyState === 'complete') inject();
+          else w.addEventListener('load', inject);
+        } catch (e) { /* ignore */ }
+        return JSON.stringify({ opened: true });
+      })()`))
+      .then((r) => {
+        console.error(`[strata-frame] pop out result`, r)
+        try {
+          if (!JSON.parse(r).opened) return
+          setPopped(true)
+          // Popup open: hide the sidebar via the visibility atom — the
+          // frame stays mounted, so the closed-poll below keeps running
+          // and can bring the pane back when the popup closes.
+          if (typeof onPopHide === 'function') { onPopHide() }
+        } catch { /* ignore */ }
+      })
+      .catch((e) => console.error(`[strata-frame] pop out failed`, ((e && e.message) || e)))
+  }
+  // While popped, poll the guest's stored proxy for `closed` so the bar
+  // flips back to "Pop out" however the popup was dismissed.
+  useEffect(() => {
+    if (!popped) return undefined
+    const el = frameRef.current
+    if (!el) return undefined
+    const iv = window.setInterval(() => {
+      Promise.resolve(el.executeJavaScript(`(function(){
+          var w = window.__hermesPopup;
+          return w ? String(w.closed) : 'none';
+        })()`))
+        .then((r) => {
+          if (r !== 'true' && r !== 'none') return
+          setPopped(false)
+          console.error(`[${logTag}]`, JSON.stringify({ event: 'pop back' }))
+          if (typeof onPopShow === 'function') { onPopShow() }
+        })
+        .catch(() => {})
+    }, 1000)
+    return () => window.clearInterval(iv)
+  }, [popped])
+  useEffect(() => {
     aliveRef.current = true
     const onMsg = (e) => {
       const d = e && e.data
       if (d && d.__strata) console.error('[strata-frame]', JSON.stringify(d))
     }
     window.addEventListener('message', onMsg)
-    fetchWebui()
+    fetchRoot()
     return () => { aliveRef.current = false; window.removeEventListener('message', onMsg) }
   }, [ctx])
   return jsx('div', {
-    ref: rootRef,
     style: { width: '100%', height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 },
     children: [
-      jsx(WebUiBar, {
-        key: 'bar', title: 'Strata', root, logTag: 'strata-frame',
-        onReload: fetchWebui, onOpen: openApp
-      }),
-      html
-        ? jsx('iframe', {
-            key: 'strata-webui',
-            srcDoc: html,
-            title: 'Strata',
-            style: { flex: 1, width: '100%', minHeight: 0, border: 'none', display: 'block', background: 'transparent' }
+      root
+        ? jsx('div', {
+            key: 'strata-guest-host',
+            ref: guestHostRef,
+            style: { flex: 1, width: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }
           })
         : jsx('div', {
             key: 'waiting',
             style: { flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 13, opacity: 0.7, padding: 16, textAlign: 'center' },
             children: error || 'Loading Strata web UI…'
-          })
+          }),
+      jsx(WebUiBar, {
+        key: 'bar', root, logTag, popped,
+        onOpen: openApp,
+        onPopToggle: popToggle
+      })
     ]
   })
 }
@@ -227,9 +371,9 @@ function SelectRow({ icon, label, value, appliedValue, options, onChange, disabl
       'aria-pressed': isDraft,
       onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (!isDraft) onChange(o.value) },
       style: {
-        fontSize: 12, padding: '2px 8px', borderRadius: 6, cursor: 'pointer',
-        border: pending ? '1px solid rgba(234,179,8,0.42)' : isApplied ? '1px solid rgba(34,197,94,0.42)' : '1px solid rgba(127,127,127,0.35)',
-        background: pending ? 'rgba(234,179,8,0.12)' : isApplied ? 'rgba(34,197,94,0.12)' : 'rgba(127,127,127,0.07)',
+        fontSize: 11, padding: '2px 8px', borderRadius: 999, cursor: 'pointer',
+        border: pending ? '1px solid rgba(74,222,128,0.5)' : isApplied ? '1px solid rgba(74,222,128,0.4)' : '1px solid rgba(127,127,127,0.35)',
+        background: pending ? 'rgba(74,222,128,0.16)' : isApplied ? 'rgba(74,222,128,0.08)' : 'rgba(127,127,127,0.07)',
         color: 'inherit', font: 'inherit',
         fontWeight: pending || isApplied ? 600 : 400
       },
@@ -239,7 +383,7 @@ function SelectRow({ icon, label, value, appliedValue, options, onChange, disabl
   const pillsChildren = [
     jsx('div', {
       key: 'pills',
-      style: { display: 'flex', flexWrap: 'wrap', gap: 4, paddingLeft: 22 },
+      style: { display: 'flex', flexWrap: 'wrap', gap: 4 },
       children: options.map((o) => pill(o))
     })
   ]
@@ -252,7 +396,7 @@ function SelectRow({ icon, label, value, appliedValue, options, onChange, disabl
       title,
       style: {
         display: 'flex', alignItems: 'center', gap: 8,
-        padding: '4px 8px', fontSize: 13,
+        fontSize: 13,
         opacity: disabled ? 0.55 : 1, pointerEvents: disabled ? 'none' : 'auto',
         ...dividerStyle
       },
@@ -271,7 +415,7 @@ function SelectRow({ icon, label, value, appliedValue, options, onChange, disabl
   return jsx('div', {
     title,
     style: {
-      padding: '6px 8px', fontSize: 13,
+      fontSize: 13,
       opacity: disabled ? 0.55 : 1, pointerEvents: disabled ? 'none' : 'auto',
       ...dividerStyle
     },
@@ -318,10 +462,10 @@ function ToggleRow({ key: _k, icon, label, value, onChange, title, divider }) {
       jsx('span', { className: 'font-medium', children: label }),
       jsx('span', {
         style: {
-          marginLeft: 8, padding: '0 6px', borderRadius: 999, fontSize: 11,
-          fontWeight: 600, color: on ? '#7ee787' : undefined,
-          background: on ? 'rgba(46,160,67,0.12)' : 'rgba(127,127,127,0.10)',
-          border: on ? '1px solid rgba(46,160,67,0.42)' : '1px solid rgba(127,127,127,0.25)'
+          marginLeft: 8, padding: '2px 8px', borderRadius: 999, fontSize: 11,
+          fontWeight: 600, color: on ? '#4ade80' : undefined,
+          background: on ? 'rgba(74,222,128,0.12)' : 'rgba(127,127,127,0.10)',
+          border: on ? '1px solid rgba(74,222,128,0.42)' : '1px solid rgba(127,127,127,0.25)'
         },
         children: on ? 'On' : 'Off'
       })
@@ -529,12 +673,12 @@ function StrataChip({ ctx, showPane, hidePane }) {
       : 'Starting Strata…')
     : null
 
-  // Status-bar tint: faint green when a model is loaded, yellow while
+  // Status-bar tint: green when a model is loaded, yellow while
   // loading, no tint otherwise (idle or server off).
   const chipTint = loadInFlight || busy || configBusy
     ? { backgroundColor: 'rgba(234,179,8,0.08)', boxShadow: 'inset 0 0 0 1px rgba(234,179,8,0.35)' }
     : resident
-      ? { backgroundColor: 'rgba(34,197,94,0.07)', boxShadow: 'inset 0 0 0 1px rgba(34,197,94,0.32)' }
+      ? { backgroundColor: 'rgba(74,222,128,0.13)', boxShadow: 'inset 0 0 0 1px rgba(74,222,128,0.65)' }
       : null
 
   return jsx(DropdownMenu, {
@@ -607,7 +751,7 @@ function StrataChip({ ctx, showPane, hidePane }) {
           }),
           jsx('div', {
             key: 'apply-row',
-            style: { padding: '6px 8px', borderTop: '1px solid rgba(127,127,127,0.18)', marginTop: 6 },
+            style: { borderTop: '1px solid rgba(127,127,127,0.18)', marginTop: 6 },
             onPointerDown: (e) => { e.stopPropagation() },
             children: jsx('button', {
               type: 'button',
@@ -615,10 +759,10 @@ function StrataChip({ ctx, showPane, hidePane }) {
               onClick: (e) => { e.stopPropagation(); e.preventDefault(); applyAll() },
               style: {
                 display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, width: '100%',
-                padding: '5px 10px', borderRadius: 6, fontSize: 13, fontWeight: 600,
+                padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 600,
                 cursor: pendingCount ? 'pointer' : 'default', font: 'inherit', color: 'inherit',
-                border: pendingCount ? '1px solid rgba(34,197,94,0.45)' : '1px solid rgba(127,127,127,0.3)',
-                background: pendingCount ? 'rgba(34,197,94,0.12)' : 'rgba(127,127,127,0.06)',
+                border: pendingCount ? '1px solid rgba(74,222,128,0.5)' : '1px solid rgba(127,127,127,0.3)',
+                background: pendingCount ? 'rgba(74,222,128,0.14)' : 'rgba(127,127,127,0.06)',
                 opacity: applyBusy || loadInFlight || busy || configBusy ? 0.6 : 1
               },
               children: applyBusy ? 'Applying…'
@@ -680,17 +824,17 @@ function StrataChip({ ctx, showPane, hidePane }) {
           !notice && serverBusy.warning ? jsx('div', { className: NOTE, children: serverBusy.warning }) : null,
           jsx('div', {
             key: 'webui-row',
-            style: { padding: '6px 8px', borderTop: '1px solid rgba(127,127,127,0.18)', marginTop: 6 },
+            style: { borderTop: '1px solid rgba(127,127,127,0.18)', marginTop: 6 },
             onPointerDown: (e) => { e.stopPropagation() },
             children: jsx('button', {
               type: 'button',
               onClick: (e) => { e.stopPropagation(); e.preventDefault(); togglePane() },
               style: {
                 display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6, width: '100%',
-                padding: '5px 10px', borderRadius: 6, fontSize: 13, fontWeight: 600,
+                padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 600,
                 cursor: 'pointer', font: 'inherit', color: 'inherit',
-                border: '1px solid rgba(127,127,127,0.3)',
-                background: 'rgba(127,127,127,0.06)'
+                border: '1px solid rgba(74,222,128,0.45)',
+                background: 'rgba(74,222,128,0.10)'
               },
               children: paneOpen ? 'Hide Strata web UI' : 'Show Strata web UI'
             })
@@ -717,7 +861,7 @@ const CHIP_CSS = `
 // Close, and the hidden state persists across launches. Mounted through a
 // disposer the chip can call (see register): hide unmounts the contribution,
 // show re-registers and asks the host to reveal it.
-function paneContribution(ctx) {
+function paneContribution(ctx, onPopHide, onPopShow) {
   return {
     id: 'strata-right',
     area: PANES_AREA,
@@ -737,7 +881,7 @@ function paneContribution(ctx) {
       // zone, which gets only a Minimize button.
       dock: { pane: 'portal-overview', pos: 'center', enforce: true }
     },
-    render: () => jsx(StrataFrame, { ctx })
+    render: () => jsx(StrataFrame, { ctx, onPopHide, onPopShow })
   }
 }
 
@@ -780,7 +924,7 @@ export default {
     let paneOff = null
     const mountPane = () => {
       if (paneOff) return
-      const off = ctx.register(paneContribution(ctx))
+      const off = ctx.register(paneContribution(ctx, hideForPop, showFromPop))
       paneOff = typeof off === 'function' ? off : null
       PANE_MOUNTED.set(true)
     }
@@ -796,21 +940,7 @@ export default {
       }
     }
 
-    const dumpStrip = (tag) => {
-      try {
-        const strips = [...document.querySelectorAll('[data-zone-tabstrip]')].map((el) => {
-          const r = el.getBoundingClientRect()
-          const btns = [...el.querySelectorAll('button')].map((b) => {
-            const br = b.getBoundingClientRect()
-            return { al: b.getAttribute('aria-label') || b.title || '', text: (b.textContent || '').trim().slice(0, 24), x: Math.round(br.x), w: Math.round(br.width) }
-          })
-          return { top: Math.round(r.top), left: Math.round(r.left), w: Math.round(r.width), h: Math.round(r.height), text: (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120), btns }
-        })
-        console.error('[strip-dump ' + tag + ']', JSON.stringify({ ls: localStorage.getItem('hermes.desktop.tabStripDefault'), strips }))
-      } catch (err) { console.error('[strip-dump ' + tag + '] err', String(err)) }
-    }
     const showPane = () => {
-      window.setTimeout(() => dumpStrip('strata-show'), 1500)
       ctx.storage.set(PANE_HIDDEN_KEY, false)
       mountPane()
       if (typeof host.revealPane === 'function') {
@@ -825,6 +955,24 @@ export default {
       unmountPane()
       ctx.storage.set(PANE_HIDDEN_KEY, true)
     }
+    // Pop-out pair: hide the sidebar without unmounting the frame (the
+    // closed-poll in StrataFrame needs the webview alive), and bring it
+    // back when the popup closes. showFromPop also re-mounts, in case the
+    // visibility hide did unmount the contribution.
+    const hideForPop = () => {
+      try {
+        if (PANE_VISIBLE && typeof PANE_VISIBLE.set === 'function') { PANE_VISIBLE.set(false); return }
+      } catch { /* fall through to the unmount hide */ }
+      hidePane()
+    }
+    const showFromPop = () => {
+      ctx.storage.set(PANE_HIDDEN_KEY, false)
+      try {
+        if (PANE_VISIBLE && typeof PANE_VISIBLE.set === 'function') { PANE_VISIBLE.set(true) }
+      } catch { /* revealPane below still restores it */ }
+      mountPane()
+      if (typeof host.revealPane === 'function') { host.revealPane(PANE_ID) }
+    }
 
     if (ctx.storage.get(PANE_HIDDEN_KEY, false) === true) {
       // Hidden with the chip last time — stay closed until the chip opens
@@ -836,19 +984,7 @@ export default {
     }
 
     ctx.register({ id: 'strata-chip', area: 'statusBar.right', order: 33, render: () => jsx(StrataChip, { ctx, showPane, hidePane }) })
-    ctx.register({ id: 'strata-frame', area: ROUTES_AREA, data: { path: PATH }, render: () => jsx(StrataFrame, { ctx }) })
-    ctx.register({ id: 'strata-nav', area: SIDEBAR_NAV_AREA, data: { path: PATH, label: 'Strata', codicon: 'server-process' } })
-    // One-shot zone-structure probe (temporary): what zones, strips and
-    // iframe homes exist right now, in this order.
-    window.setTimeout(() => {
-      try {
-        const r = (el) => { const b = el.getBoundingClientRect(); return [Math.round(b.top), Math.round(b.left), Math.round(b.width), Math.round(b.height)] }
-        const zones = [...document.querySelectorAll('[data-zone-pane]')].map((el) => ({ id: el.getAttribute('data-zone-pane'), top: el.getAttribute('data-window-top'), rect: r(el), kids: el.children.length }))
-        const strips = [...document.querySelectorAll('[data-zone-tabstrip], [data-panel-page-header]')].map((el) => ({ sel: el.hasAttribute('data-zone-tabstrip') ? 'tabstrip' : 'page-header', rect: r(el), text: (el.textContent || '').slice(0, 60) }))
-        const frames = [...document.querySelectorAll('iframe')].map((el) => ({ title: el.title, rect: r(el), zone: (el.closest('[data-zone-pane]') || {}).getAttribute ? el.closest('[data-zone-pane]').getAttribute('data-zone-pane') : null }))
-        console.error('[zone-probe strata]', JSON.stringify({ zones, strips, frames }))
-      } catch (err) { console.error('[zone-probe strata] err', String(err)) }
-    }, 2500)
-
+    // Pop-out is a detached OS window off the right pane's "Pop out"
+    // button (see StrataFrame) — no full-page route, no left rail row.
   }
 }
