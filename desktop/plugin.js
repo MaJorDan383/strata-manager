@@ -617,7 +617,9 @@ function StrataChip({ ctx, showPane, hidePane }) {
   const setEngineConfig = (patch) => {
     if (typeof ctx.rest !== 'function') return Promise.resolve(null)
     setConfigBusy(true); setNotice('')
-    return ctx.rest('/config', { method: 'POST', body: patch, timeoutMs: 30000 })
+    // /config restarts the engine (up to 90s wait) and reloads the resident
+    // model (up to 60s), so it needs a longer budget than the other routes.
+    return ctx.rest('/config', { method: 'POST', body: patch, timeoutMs: 180000 })
       .then((r) => {
         if (!aliveRef.current) return r
         setConfigBusy(false)
