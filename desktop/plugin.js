@@ -371,7 +371,7 @@ function SelectRow({ icon, label, value, appliedValue, options, onChange, disabl
       'aria-pressed': isDraft,
       onClick: (e) => { e.stopPropagation(); e.preventDefault(); if (!isDraft) onChange(o.value) },
       style: {
-        fontSize: 11, padding: rectangular ? '4px 10px' : '2px 8px', borderRadius: rectangular ? 6 : 999, cursor: 'pointer',
+        fontSize: 11, padding: '2px 8px', borderRadius: rectangular ? 6 : 999, cursor: 'pointer',
         border: pending ? '1px solid rgba(74,222,128,0.5)' : isApplied ? '1px solid rgba(74,222,128,0.4)' : '1px solid rgba(127,127,127,0.35)',
         background: pending ? 'rgba(74,222,128,0.16)' : isApplied ? 'rgba(74,222,128,0.08)' : 'rgba(127,127,127,0.07)',
         color: 'inherit', font: 'inherit',
@@ -479,7 +479,7 @@ function ToggleRow({ key: _k, icon, label, value, onChange, title, divider }) {
   return jsx(DropdownMenuItem, {
     key: _k,
     title: title || label,
-    style: divider ? { borderTop: '1px solid rgba(127,127,127,0.18)' } : undefined,
+    style: divider ? { borderTop: '1px solid rgba(127,127,127,0.18)', marginTop: 6 } : undefined,
     onSelect: () => onChange(!on),
     children: [
       jsx(Codicon, { name: icon, className: 'mr-2 text-xs' }),
@@ -757,7 +757,6 @@ function StrataChip({ ctx, showPane, hidePane }) {
             onChange: pickSlots,
             horizontal: true,
             rectangular: true,
-            divider: true,
             disabled: loadInFlight || busy || configBusy,
             title: 'Parallel request slots (--parallel). Staged — Apply & Reload edits the run config and restarts the engine.'
           }),
@@ -770,6 +769,7 @@ function StrataChip({ ctx, showPane, hidePane }) {
             appliedValue: ctxDisplay,
             options: ctxOptions,
             onChange: pickCtx,
+            rectangular: true,
             divider: true,
             disabled: loadInFlight || busy || configBusy,
             title: 'Max context length for the model (--ctx). Staged — Apply & Reload edits the run config and restarts the engine.'
@@ -805,6 +805,7 @@ function StrataChip({ ctx, showPane, hidePane }) {
             options: idleOptions,
             onChange: pickIdle,
             single: true,
+            rectangular: true,
             divider: true,
             title: 'Idle auto-sleep: the engine releases VRAM after this many minutes without generation. Off disables it. Applies immediately.'
           }),
