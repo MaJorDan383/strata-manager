@@ -202,7 +202,7 @@ def _matches(inst: dict, model: str) -> bool:
         return True
     ids = {str(inst.get(k) or "").strip().lower()
            for k in ("apiModelId", "model") if str(inst.get(k) or "").strip()}
-    return not ids or want in ids
+    return bool(ids) and want in ids
 
 
 def serving_base(root: str, inst: dict | None) -> str:

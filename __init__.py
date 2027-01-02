@@ -179,21 +179,32 @@ _START_LOG_NAME = "_strata_start.log"
 
 
 def _by_path(filename: str):
-    """Import a sibling module by file path.
+    """Import a sibling module by file path, compiling from source.
 
     ``__init__`` is loaded under more than one name (``hermes_plugins.strata_lifecycle``
     in the gateway, by file path in the test harness), so a relative import is not
     dependable. Both modules are stdlib-only by design, which is what lets the dashboard
     half import the same code from a different process.
+
+    Compile the source directly rather than using ``spec_from_file_location`` +
+    ``exec_module``: the latter can reuse a stale ``.pyc`` whose timestamp and size both
+    match the edited file (one-second granularity), so a same-size/same-mtime edit would
+    be invisible to the agent half after a remount.
     """
     global _LAUNCHER
     if filename == "strata_launch.py" and _LAUNCHER is not None:
         return _LAUNCHER
     path = _PLUGIN_DIR / filename
-    spec = importlib.util.spec_from_file_location("strata_lifecycle_" + filename[:-3], path)
+    name = "strata_lifecycle_" + filename[:-3]
+    # Compile from source: SourceFileLoader may reuse a .pyc whose timestamp and
+    # size both match the edited file (one-second granularity).
+    spec = importlib.util.spec_from_loader(name, loader=None, origin=str(path))
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    mod.__file__ = str(path)
+    source = path.read_text(encoding="utf-8")
+    code = compile(source, str(path), "exec")
+    sys.modules[name] = mod
+    exec(code, mod.__dict__)
     if filename == "strata_launch.py":
         _LAUNCHER = mod
     return mod
@@ -593,7 +604,7 @@ def _first_healthy(base_url: str, key: str, timeout: float = HEALTH_TIMEOUT_S,
             continue
         if model:
             served = str(health.get("model") or "").strip()
-            if served and served.lower() != model.strip().lower():
+            if not served or served.lower() != model.strip().lower():
                 continue
         candidate = root.rstrip("/") + "/v1"
         if health.get("loaded"):
